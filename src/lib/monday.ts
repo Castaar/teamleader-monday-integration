@@ -3,12 +3,12 @@
 
 const MONDAY_API_URL = "https://api.monday.com/v2";
 
-async function mondayRequest(query: string, variables: Record<string, unknown>) {
+async function mondayRequest(query: string, variables: Record<string, unknown>, apiToken?: string) {
   const res = await fetch(MONDAY_API_URL, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
-      Authorization: process.env.MONDAY_API_TOKEN!,
+      Authorization: apiToken || process.env.MONDAY_API_TOKEN!,
     },
     body: JSON.stringify({ query, variables }),
   });
@@ -30,12 +30,10 @@ interface CreateItemParams {
   columnValues?: Record<string, unknown>;
 }
 
-export async function createMondayItem({
-  boardId,
-  groupId,
-  itemName,
-  columnValues,
-}: CreateItemParams) {
+export async function createMondayItem(
+  { boardId, groupId, itemName, columnValues }: CreateItemParams,
+  apiToken?: string
+) {
   const query = `
     mutation CreateItem($boardId: ID!, $groupId: String!, $itemName: String!, $columnValues: JSON) {
       create_item(
@@ -56,7 +54,65 @@ export async function createMondayItem({
     columnValues: columnValues ? JSON.stringify(columnValues) : undefined,
   };
 
-  return mondayRequest(query, variables);
+  return mondayRequest(query, variables, apiToken);
+}
+
+// Post een update (comment) op een bestaand item — enkel de auteur/admin kan dit nadien bewerken.
+// Geef apiToken mee (persoonlijk token van de offertemaker) zodat de update namens die persoon staat.
+export async function createMondayUpdate(itemId: string, body: string, apiToken?: string) {
+  const query = `
+    mutation CreateUpdate($itemId: ID!, $body: String!) {
+      create_update(item_id: $itemId, body: $body) {
+        id
+      }
+    }
+  `;
+
+  return mondayRequest(query, { itemId, body }, apiToken);
+}
+
+// Maakt een nieuwe kolom aan op een board (bv. eenmalig een "Briefing" long-text kolom).
+export async function createColumn(boardId: string, title: string, columnType: string) {
+  const query = `
+    mutation CreateColumn($boardId: ID!, $title: String!, $columnType: ColumnType!) {
+      create_column(board_id: $boardId, title: $title, column_type: $columnType) {
+        id
+        title
+      }
+    }
+  `;
+
+  return mondayRequest(query, { boardId, title, columnType });
+}
+
+export async function deleteColumn(boardId: string, columnId: string) {
+  const query = `
+    mutation DeleteColumn($boardId: ID!, $columnId: String!) {
+      delete_column(board_id: $boardId, column_id: $columnId) {
+        id
+      }
+    }
+  `;
+  return mondayRequest(query, { boardId, columnId });
+}
+
+// Zet de waarde van een kolom op een item — iedereen met toegang kan dit nadien
+// gewoon in Monday zelf aanpassen en opslaan, in tegenstelling tot een update/comment.
+export async function changeColumnValue(
+  itemId: string,
+  boardId: string,
+  columnId: string,
+  value: unknown
+) {
+  const query = `
+    mutation ChangeColumnValue($itemId: ID!, $boardId: ID!, $columnId: String!, $value: JSON!) {
+      change_column_value(item_id: $itemId, board_id: $boardId, column_id: $columnId, value: $value) {
+        id
+      }
+    }
+  `;
+
+  return mondayRequest(query, { itemId, boardId, columnId, value: JSON.stringify(value) });
 }
 
 // Handig hulpmiddel tijdens setup: haalt alle groepen + kolommen van een board op,

@@ -54,7 +54,7 @@ export async function refreshAccessToken(refreshToken: string) {
   return res.json();
 }
 
-// Haalt de volledige offerte-info op (webhook geeft alleen een ID mee)
+// Haalt de volledige offerte-info op
 export async function getQuotation(accessToken: string, quotationId: string) {
   const res = await fetch(`${TL_API_BASE}/quotations.info`, {
     method: "POST",
@@ -73,8 +73,105 @@ export async function getQuotation(accessToken: string, quotationId: string) {
   return data.data;
 }
 
+// Haalt een deal op. De deal.won webhook geeft enkel een deal-ID mee;
+// de deal bevat op zijn beurt de gekoppelde offerte(s) (deal.quotations)
+// en de klant (deal.lead.customer).
+export async function getDeal(accessToken: string, dealId: string) {
+  const res = await fetch(`${TL_API_BASE}/deals.info`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${accessToken}`,
+    },
+    body: JSON.stringify({ id: dealId }),
+  });
+
+  if (!res.ok) {
+    throw new Error(`Teamleader deals.info failed: ${res.status} ${await res.text()}`);
+  }
+
+  const data = await res.json();
+  return data.data;
+}
+
+export async function getCompany(accessToken: string, companyId: string) {
+  const res = await fetch(`${TL_API_BASE}/companies.info`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${accessToken}`,
+    },
+    body: JSON.stringify({ id: companyId }),
+  });
+
+  if (!res.ok) {
+    throw new Error(`Teamleader companies.info failed: ${res.status} ${await res.text()}`);
+  }
+
+  const data = await res.json();
+  return data.data;
+}
+
+export async function getContact(accessToken: string, contactId: string) {
+  const res = await fetch(`${TL_API_BASE}/contacts.info`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${accessToken}`,
+    },
+    body: JSON.stringify({ id: contactId }),
+  });
+
+  if (!res.ok) {
+    throw new Error(`Teamleader contacts.info failed: ${res.status} ${await res.text()}`);
+  }
+
+  const data = await res.json();
+  return data.data;
+}
+
+export async function listUsers(accessToken: string) {
+  const res = await fetch(`${TL_API_BASE}/users.list`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${accessToken}`,
+    },
+    body: JSON.stringify({ page: { size: 100 } }),
+  });
+
+  if (!res.ok) {
+    throw new Error(`Teamleader users.list failed: ${res.status} ${await res.text()}`);
+  }
+
+  const data = await res.json();
+  return data.data;
+}
+
+export async function getUser(accessToken: string, userId: string) {
+  const res = await fetch(`${TL_API_BASE}/users.info`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${accessToken}`,
+    },
+    body: JSON.stringify({ id: userId }),
+  });
+
+  if (!res.ok) {
+    throw new Error(`Teamleader users.info failed: ${res.status} ${await res.text()}`);
+  }
+
+  const data = await res.json();
+  return data.data;
+}
+
 // Registreert de webhook-subscriptie bij Teamleader (eenmalig uit te voeren, bv. via een setup-script)
-export async function registerWebhook(accessToken: string, webhookUrl: string) {
+export async function registerWebhook(
+  accessToken: string,
+  webhookUrl: string,
+  eventType: string = "quotation.accepted"
+) {
   const res = await fetch(`${TL_API_BASE}/webhooks.register`, {
     method: "POST",
     headers: {
@@ -83,7 +180,7 @@ export async function registerWebhook(accessToken: string, webhookUrl: string) {
     },
     body: JSON.stringify({
       url: webhookUrl,
-      types: ["quotation.accepted"], // exacte event-naam nog te bevestigen in de Teamleader docs
+      types: [eventType],
     }),
   });
 
@@ -91,5 +188,7 @@ export async function registerWebhook(accessToken: string, webhookUrl: string) {
     throw new Error(`Teamleader webhook registratie failed: ${res.status} ${await res.text()}`);
   }
 
-  return res.json();
+  // webhooks.register geeft 204 No Content terug bij succes, geen JSON body.
+  const text = await res.text();
+  return text ? JSON.parse(text) : { status: res.status };
 }

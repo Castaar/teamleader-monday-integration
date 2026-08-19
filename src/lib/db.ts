@@ -60,3 +60,28 @@ export async function markQuotationProcessed(
     ON CONFLICT (quotation_id) DO NOTHING
   `;
 }
+
+export async function getMondayTokenForTeamleaderUser(
+  teamleaderUserId: string
+): Promise<string | null> {
+  const { rows } = await sql`
+    SELECT monday_api_token FROM monday_user_tokens WHERE teamleader_user_id = ${teamleaderUserId}
+  `;
+  return rows.length > 0 ? rows[0].monday_api_token : null;
+}
+
+export async function saveMondayTokenForTeamleaderUser(
+  teamleaderUserId: string,
+  teamleaderUserName: string,
+  mondayApiToken: string
+) {
+  await sql`
+    INSERT INTO monday_user_tokens (teamleader_user_id, teamleader_user_name, monday_api_token, updated_at)
+    VALUES (${teamleaderUserId}, ${teamleaderUserName}, ${mondayApiToken}, now())
+    ON CONFLICT (teamleader_user_id)
+    DO UPDATE SET
+      teamleader_user_name = EXCLUDED.teamleader_user_name,
+      monday_api_token = EXCLUDED.monday_api_token,
+      updated_at = now()
+  `;
+}
