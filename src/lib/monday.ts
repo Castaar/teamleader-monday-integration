@@ -57,6 +57,33 @@ export async function createMondayItem(
   return mondayRequest(query, variables, apiToken);
 }
 
+// Maakt een subitem aan onder een bestaand item (bv. een plugin onder de website).
+export async function createMondaySubitem(
+  parentItemId: string,
+  itemName: string,
+  columnValues?: Record<string, unknown>,
+  apiToken?: string
+) {
+  const query = `
+    mutation CreateSubitem($parentItemId: ID!, $itemName: String!, $columnValues: JSON) {
+      create_subitem(
+        parent_item_id: $parentItemId,
+        item_name: $itemName,
+        column_values: $columnValues
+      ) {
+        id
+        board { id }
+      }
+    }
+  `;
+
+  return mondayRequest(
+    query,
+    { parentItemId, itemName, columnValues: columnValues ? JSON.stringify(columnValues) : undefined },
+    apiToken
+  );
+}
+
 // Post een update (comment) op een bestaand item — enkel de auteur/admin kan dit nadien bewerken.
 // Geef apiToken mee (persoonlijk token van de offertemaker) zodat de update namens die persoon staat.
 export async function createMondayUpdate(itemId: string, body: string, apiToken?: string) {
@@ -113,6 +140,15 @@ export async function changeColumnValue(
   `;
 
   return mondayRequest(query, { itemId, boardId, columnId, value: JSON.stringify(value) });
+}
+
+// Geeft het Monday user-ID terug dat bij het meegegeven token hoort — zo weten
+// we welke Monday-persoon in de ACCOUNT-kolom gezet moet worden, zonder dat
+// iemand apart zijn Monday user-ID moet opzoeken/doorgeven.
+export async function getMe(apiToken: string): Promise<string | undefined> {
+  const query = `query { me { id } }`;
+  const data = await mondayRequest(query, {}, apiToken);
+  return data?.me?.id;
 }
 
 // Handig hulpmiddel tijdens setup: haalt alle groepen + kolommen van een board op,

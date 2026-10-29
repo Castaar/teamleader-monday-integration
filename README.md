@@ -38,3 +38,24 @@ Dit vul je in bij het aanmaken van de integratie op marketplace.teamleader.eu.
 ### 4. Board-structuur opvragen
 Gebruik `getBoardStructure()` uit `src/lib/monday.ts` om de group-IDs en kolom-IDs
 van je Monday boards op te vragen (nodig voor de mapping-config).
+
+## Stiksel (tweede Teamleader-account)
+
+Stiksel gebruikt dezelfde Teamleader-integratie (zelfde client ID), maar een eigen
+token-rij en eigen webhook. Elke gewonnen Stiksel-deal wordt **1 item** op het
+TEXTIEL-bord (groep "OFFERTE GOEDGEKEURD - WACHTEN OP ONTWERP"), met alle
+offerteregels als lijst in de briefing ("Stiksel - Briefing textiel").
+
+1. Env vars in Vercel zetten: `MONDAY_BOARD_TEXTIEL=2287649713`,
+   `MONDAY_GROUP_TEXTIEL=nieuwe_groep__1`, daarna opnieuw deployen.
+2. Ga naar `/connect?account=stiksel` en log in met een **Stiksel**-account in
+   Teamleader (eerst uitloggen uit Castaar, of privévenster).
+3. Webhook registreren (eenmalig):
+   ```bash
+   curl -X POST "https://JOUW-APP.vercel.app/api/teamleader/register-webhook?account=stiksel&secret=WEBHOOK_SECRET"
+   ```
+4. Stiksel-medewerkers koppelen hun Monday-token via `/link-monday?account=stiksel`
+   (anders wordt het item via het gedeelde `MONDAY_API_TOKEN` aangemaakt en blijft
+   de ACCOUNT-kolom leeg).
+
+Castaar blijft ongewijzigd werken: URL's zonder `?account=` vallen terug op Castaar.

@@ -7,7 +7,7 @@ interface Option {
   label: string;
 }
 
-export default function LinkMondayForm({ options }: { options: Option[] }) {
+export default function LinkMondayForm({ options, account }: { options: Option[]; account: string }) {
   const [userId, setUserId] = useState("");
   const [token, setToken] = useState("");
   const [status, setStatus] = useState<"idle" | "saving" | "done" | "error">("idle");
@@ -19,7 +19,7 @@ export default function LinkMondayForm({ options }: { options: Option[] }) {
       const res = await fetch("/api/monday/link-token", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ teamleaderUserId: userId, mondayApiToken: token }),
+        body: JSON.stringify({ account, teamleaderUserId: userId, mondayApiToken: token }),
       });
       if (!res.ok) throw new Error(await res.text());
       setStatus("done");

@@ -1,15 +1,16 @@
 // Geeft altijd een geldig Teamleader access token terug, ververst automatisch indien nodig.
 import { getTeamleaderTokens, saveTeamleaderTokens } from "@/lib/db";
 import { refreshAccessToken } from "@/lib/teamleader";
+import { DEFAULT_ACCOUNT, type TeamleaderAccount } from "@/lib/accounts";
 
 const EXPIRY_MARGIN_MS = 60 * 1000; // 1 minuut marge
 
-export async function getValidAccessToken(): Promise<string> {
-  const tokens = await getTeamleaderTokens();
+export async function getValidAccessToken(account: TeamleaderAccount = DEFAULT_ACCOUNT): Promise<string> {
+  const tokens = await getTeamleaderTokens(account);
 
   if (!tokens) {
     throw new Error(
-      "Geen Teamleader tokens gevonden in database. Doorloop eerst de OAuth-koppeling via /connect."
+      `Geen Teamleader tokens (${account}) gevonden in database. Doorloop eerst de OAuth-koppeling via /connect?account=${account}.`
     );
   }
 
@@ -19,10 +20,10 @@ export async function getValidAccessToken(): Promise<string> {
     return tokens.accessToken;
   }
 
-  console.log("[teamleader-auth] Access token verlopen, vernieuwen via refresh token...");
+  console.log(`[teamleader-auth] Access token (${account}) verlopen, vernieuwen via refresh token...`);
 
   const refreshed = await refreshAccessToken(tokens.refreshToken);
-  await saveTeamleaderTokens(refreshed);
+  await saveTeamleaderTokens(refreshed, account);
 
   console.log("[teamleader-auth] Access token vernieuwd.");
 

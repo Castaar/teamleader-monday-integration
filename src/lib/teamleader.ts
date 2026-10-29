@@ -5,12 +5,15 @@ const TL_AUTH_URL = "https://focus.teamleader.eu/oauth2/authorize";
 const TL_TOKEN_URL = "https://focus.teamleader.eu/oauth2/access_token";
 const TL_API_BASE = "https://api.teamleader.eu";
 
-export function getTeamleaderAuthUrl() {
+// state = de account-key (castaar/stiksel), komt ongewijzigd terug op de callback
+// zodat we weten in welke token-rij de tokens moeten.
+export function getTeamleaderAuthUrl(state?: string) {
   const params = new URLSearchParams({
     client_id: process.env.TEAMLEADER_CLIENT_ID!,
     redirect_uri: process.env.TEAMLEADER_REDIRECT_URI!,
     response_type: "code",
   });
+  if (state) params.set("state", state);
   return `${TL_AUTH_URL}?${params.toString()}`;
 }
 
@@ -170,7 +173,7 @@ export async function getUser(accessToken: string, userId: string) {
 export async function registerWebhook(
   accessToken: string,
   webhookUrl: string,
-  eventType: string = "quotation.accepted"
+  eventTypes: string[] = ["deal.won", "deal.updated"]
 ) {
   const res = await fetch(`${TL_API_BASE}/webhooks.register`, {
     method: "POST",
@@ -180,7 +183,7 @@ export async function registerWebhook(
     },
     body: JSON.stringify({
       url: webhookUrl,
-      types: [eventType],
+      types: eventTypes,
     }),
   });
 

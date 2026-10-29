@@ -1,15 +1,53 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getDeal, getQuotation, getCompany, getContact, getUser } from "@/lib/teamleader";
-import { createMondayItem, createMondayUpdate } from "@/lib/monday";
+import { createMondayItem, createMondaySubitem, createMondayUpdate, getMe } from "@/lib/monday";
 import { getValidAccessToken } from "@/lib/teamleader-auth";
-import { isQuotationProcessed, markQuotationProcessed, getMondayTokenForTeamleaderUser } from "@/lib/db";
+import { parseAccount, type TeamleaderAccount } from "@/lib/accounts";
+import {
+  isQuotationProcessed,
+  markQuotationProcessed,
+  getMondayTokenForTeamleaderUser,
+  getProcessedQuotation,
+  updateQuotationRemark,
+} from "@/lib/db";
 
-// Groep waarin het nieuwe item moet komen: "BRIEFING NIET VOLLEDIG".
-// Group-ID's verschillen per board (Monday's group-ID's zijn niet gedeeld tussen boards!),
-// dus per board een eigen env var.
+// Groep waarin het nieuwe item moet komen: "BRIEFING NIET VOLLEDIG" (of de
+// dichtstbijzijnde variant op dat board). Group-ID's, ACCOUNT-kolom-ID's en
+// OFFERTE-kolom-ID's verschillen allemaal per board (Monday deelt geen ID's
+// tussen boards), dus per board apart geconfigureerd.
 const GROUP_ENV_VAR_BY_BOARD: Record<string, string> = {
   MONDAY_BOARD_WEBSITES: "MONDAY_GROUP_WEBSITES",
   MONDAY_BOARD_ONTWERP: "MONDAY_GROUP_ONTWERP",
+  MONDAY_BOARD_ADVERTISING: "MONDAY_GROUP_ADVERTISING",
+  MONDAY_BOARD_DIGITAL: "MONDAY_GROUP_DIGITAL",
+  MONDAY_BOARD_COPY: "MONDAY_GROUP_COPY",
+  MONDAY_BOARD_SOCIAL: "MONDAY_GROUP_SOCIAL",
+  MONDAY_BOARD_FOTOVIDEO: "MONDAY_GROUP_FOTOVIDEO",
+  MONDAY_BOARD_TEST: "MONDAY_GROUP_TEST",
+};
+
+// ACCOUNT-kolom (people-type) heet niet overal hetzelfde ("person" vs "mensen").
+const ACCOUNT_COLUMN_BY_BOARD: Record<string, string> = {
+  MONDAY_BOARD_WEBSITES: "person",
+  MONDAY_BOARD_ONTWERP: "person",
+  MONDAY_BOARD_ADVERTISING: "person",
+  MONDAY_BOARD_DIGITAL: "mensen",
+  MONDAY_BOARD_COPY: "mensen",
+  MONDAY_BOARD_SOCIAL: "person",
+  MONDAY_BOARD_FOTOVIDEO: "person",
+  MONDAY_BOARD_TEST: "person",
+};
+
+// OFFERTE-kolom: meestal een number-kolom, bij Copywriting een tekst-kolom.
+const OFFERTE_COLUMN_BY_BOARD: Record<string, { id: string; type: "number" | "text" }> = {
+  MONDAY_BOARD_WEBSITES: { id: "nummers", type: "number" },
+  MONDAY_BOARD_ONTWERP: { id: "nummers2", type: "number" },
+  MONDAY_BOARD_ADVERTISING: { id: "nummers", type: "number" },
+  MONDAY_BOARD_DIGITAL: { id: "nummers", type: "number" },
+  MONDAY_BOARD_COPY: { id: "tekst__1", type: "text" },
+  MONDAY_BOARD_SOCIAL: { id: "nummers", type: "number" },
+  MONDAY_BOARD_FOTOVIDEO: { id: "offerte", type: "number" },
+  MONDAY_BOARD_TEST: { id: "nummers", type: "number" },
 };
 
 type BriefingKind =
@@ -24,7 +62,8 @@ type BriefingKind =
   | "social_extra"
   | "copy"
   | "productie_intern_folie"
-  | "productie_intern_nietfolie";
+  | "productie_intern_nietfolie"
+  | "fotovideo";
 
 // ---------------------------------------------------------------------------
 // Bepaalt, op basis van de omschrijving van de eerste offerteregel, welk
@@ -35,7 +74,7 @@ type BriefingKind =
 // ---------------------------------------------------------------------------
 function resolveBoardForProduct(
   productDescription: string | undefined
-): { boardEnvVar: string; projectType: string; briefingKinds: BriefingKind[] } | null {
+): { boardEnvVar: string; projectType: string; briefingKinds: BriefingKind[]; isPlugin?: boolean } | null {
   if (!productDescription) return null;
   const desc = productDescription.trim().toLowerCase();
 
@@ -60,7 +99,18 @@ function resolveBoardForProduct(
     };
   }
 
-  if (/codering|plugin website:/.test(desc)) {
+  if (/^plugin website:/.test(desc)) {
+    // Plugin-regels worden geen eigen item, maar een subitem op het hoofd-website-item
+    // van dezelfde offerte (zie POST-handler).
+    return {
+      boardEnvVar: "MONDAY_BOARD_WEBSITES",
+      projectType: "Website",
+      briefingKinds: ["web"],
+      isPlugin: true,
+    };
+  }
+
+  if (/codering/.test(desc)) {
     return { boardEnvVar: "MONDAY_BOARD_WEBSITES", projectType: "Website", briefingKinds: ["web"] };
   }
 
@@ -72,17 +122,27 @@ function resolveBoardForProduct(
     };
   }
 
-  if (/advertising/.test(desc)) {
-    return { boardEnvVar: "MONDAY_BOARD_WEBSITES", projectType: "Advertising", briefingKinds: ["advertising"] };
+  // Motion design hoort bij het Foto/Video/Motion Design-bord, niet Ontwerp.
+  if (/motion design/.test(desc)) {
+    return {
+      boardEnvVar: "MONDAY_BOARD_FOTOVIDEO",
+      projectType: extractOpdrachtNaam(productDescription) ?? "Motion design",
+      briefingKinds: ["fotovideo"],
+    };
   }
 
-  // Digital: SEO, Google Ads/Analytics/My Business, conversietracking, mailing, websitestructuur.
-  if (/seo|geo\)|google ads|google analytics|google my business|conversietracking|mailing:|websitestructuur|social media ads/.test(desc)) {
-    return { boardEnvVar: "MONDAY_BOARD_WEBSITES", projectType: "Digital", briefingKinds: ["digital"] };
+  if (/advertising/.test(desc)) {
+    return { boardEnvVar: "MONDAY_BOARD_ADVERTISING", projectType: "Advertising", briefingKinds: ["advertising"] };
+  }
+
+  // Digital: SEO, Google Ads/Analytics/My Business, conversietracking, mailing, websitestructuur,
+  // social media ads ("SoMe ads" ook, bv. "Copywriting: SoMe ads (project X)" hoort bij Digital, niet Copy).
+  if (/seo|geo\)|google ads|google analytics|google my business|conversietracking|mailing:|websitestructuur|social media ads|\bsome[\s-]?ads\b/.test(desc)) {
+    return { boardEnvVar: "MONDAY_BOARD_DIGITAL", projectType: "Digital", briefingKinds: ["digital"] };
   }
 
   if (/^\(seo en geo\) copywriting|copywriting/.test(desc)) {
-    return { boardEnvVar: "MONDAY_BOARD_WEBSITES", projectType: "Copy", briefingKinds: ["copy"] };
+    return { boardEnvVar: "MONDAY_BOARD_COPY", projectType: "Copy", briefingKinds: ["copy"] };
   }
 
   // Social media: onderhoud/opstart = abonnement, extra posts/startmeeting = losse post.
@@ -90,29 +150,35 @@ function resolveBoardForProduct(
   if (/^social media:/.test(desc)) {
     const isAbo = /onderhoud|opstart/.test(desc);
     return {
-      boardEnvVar: "MONDAY_BOARD_WEBSITES",
+      boardEnvVar: "MONDAY_BOARD_SOCIAL",
       projectType: "Social",
       briefingKinds: [isAbo ? "social_abo" : "social_extra"],
     };
   }
 
-  // Folie/plaatsingswerk -> PRODUCTIE INTERN (folie-variant).
+  // Productie intern (folie + niet-folie): nog geen definitieve briefing-regels
+  // per opdracht, en wordt meestal door de ontwerper klaargezet i.p.v. account.
+  // Blijft daarom voorlopig op het testbord i.p.v. het echte PRODUCTIE INTERN-bord.
   if (/printfolie|snijfolie|dibond|forex|magneet|plaatsing:|ontvetter|lijmverwijderaar|turbo beton/.test(desc)) {
     return {
-      boardEnvVar: "MONDAY_BOARD_WEBSITES",
+      boardEnvVar: "MONDAY_BOARD_TEST",
       projectType: "Productie intern (folie)",
       briefingKinds: ["productie_intern_folie"],
     };
   }
-
-  // Drukwerk/signalisatie-producten (beginnen met "xxx x ...") -> PRODUCTIE INTERN (niet-folie-variant).
-  // AANNAME: alles hier gaat ervan uit dat het intern geproduceerd wordt, niet extern besteld —
-  // dat onderscheid staat niet in de productnaam, dus controleer dit zelf.
   if (/^(xxx|\d+) x /.test(desc)) {
     return {
-      boardEnvVar: "MONDAY_BOARD_WEBSITES",
+      boardEnvVar: "MONDAY_BOARD_TEST",
       projectType: "Productie intern",
       briefingKinds: ["productie_intern_nietfolie"],
+    };
+  }
+
+  if (/^foto:|^video:/.test(desc)) {
+    return {
+      boardEnvVar: "MONDAY_BOARD_FOTOVIDEO",
+      projectType: extractOpdrachtNaam(productDescription) ?? "Foto/Video",
+      briefingKinds: ["fotovideo"],
     };
   }
 
@@ -166,14 +232,77 @@ function extractOntwerpSubType(description: string | undefined): string {
   return raw.charAt(0).toUpperCase() + raw.slice(1);
 }
 
-// Kolom-ID van de "OFFERTE"-kolom op het Websites-bord (uit getBoardStructure()).
-const WEBSITES_OFFERTE_COLUMN_ID = "nummers";
+// Korte "opdracht-naam" uit de offerteregel, voor in de item-titel — anders zijn
+// meerdere items van dezelfde categorie (bv. 3x "Digital") niet te onderscheiden
+// zonder te moeten doorklikken. Strip bekende prefixen, neem tot de eerste komma.
+function extractOpdrachtNaam(description: string | undefined): string | undefined {
+  if (!description) return undefined;
+  let d = description.trim();
+  d = d.replace(/^\(seo en geo\)\s*/i, "");
+  d = d.replace(/^codering:\s*/i, "");
+  d = d.replace(/^plugin website:\s*/i, "Plugin: ");
+  d = d.replace(/^video:\s*/i, "");
+  d = d.replace(/^foto:\s*/i, "");
+  d = d.replace(/^copywriting:\s*/i, "");
+  // Bij Video/Foto staat de projectnaam vóór " - taaktype" (bv. "Bedrijfsfilm - pre productie, ...");
+  // valt anders terug op tot de eerste komma (bv. "Homepage tekst NL, €90/uur, ...").
+  const dashIndex = d.indexOf(" - ");
+  const base = dashIndex !== -1 ? d.slice(0, dashIndex) : d.split(",")[0];
+  const trimmed = base.trim();
+  if (!trimmed) return undefined;
+  return trimmed.charAt(0).toUpperCase() + trimmed.slice(1);
+}
+
+// Koppelt PRINT-regels aan het bijhorende ontwerp-item, op basis van het eerste
+// woord van de opdracht-naam (bv. "Brochure (12 blz)" -> "brochure"). Vangt
+// enkel print-regels op die dat woord ergens in hun omschrijving bevatten —
+// zo krijgt "Ontwerp: roll-up" enkel de roll-up-regel te zien, niet de brochure.
+function matchPrintItemsForOntwerp(printItems: string[], opdrachtNaam: string): string[] {
+  const keyword = opdrachtNaam
+    .replace(/\(.*?\)/g, "")
+    .trim()
+    .split(/\s+/)[0]
+    ?.toLowerCase();
+  if (!keyword) return [];
+  return printItems.filter((p) => p.toLowerCase().includes(keyword));
+}
 
 // ---------------------------------------------------------------------------
 // Briefing-templates — gebaseerd op "2026_Monday briefings.docx".
 // Wat automatisch bekend is, wordt ingevuld; de rest laat je zelf aanvullen
 // (contactpersoon, uren, deadline, ...) rechtstreeks in de Monday-update.
 // ---------------------------------------------------------------------------
+// Monday's create_update ondersteunt HTML (<b>, <br>, ...), geen Markdown.
+// toBriefingHtml maakt van een array regels een HTML-string: eerste regel
+// (titel) vet, en "Label: waarde"-regels krijgen een vet label.
+function escapeHtml(value: string): string;
+function escapeHtml(value: string | undefined): string | undefined;
+function escapeHtml(value: string | undefined): string | undefined {
+  if (value == null) return value;
+  return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+function sanitizeCustomerForHtml(c?: CustomerDetails): CustomerDetails | undefined {
+  if (!c) return c;
+  const out: CustomerDetails = {};
+  for (const [k, v] of Object.entries(c)) {
+    (out as Record<string, string | undefined>)[k] = typeof v === "string" ? escapeHtml(v) : v;
+  }
+  return out;
+}
+
+function toBriefingHtml(lines: string[]): string {
+  return lines
+    .map((line, i) => {
+      if (i === 0) return `<b>${line}</b>`;
+      // Lijstregels ("- 10 x Polo: ...") niet als label behandelen.
+      const match = line.startsWith("- ") ? null : line.match(/^([^:]+):(.*)$/);
+      if (match) return `<b>${match[1]}:</b>${match[2]}`;
+      return line;
+    })
+    .join("<br>");
+}
+
 interface CustomerDetails {
   companyName?: string;
   firstName?: string;
@@ -196,27 +325,34 @@ function buildOntwerpBriefing(params: {
   quantity?: number;
   printItems?: string[];
 }) {
-  const productieOfferte =
+  const productieOfferteLines =
     params.printItems && params.printItems.length > 0
-      ? ["Status productie offerte: ", ...params.printItems.map((p) => `- ${p}`)].join("\n")
-      : "Status productie offerte: ";
+      ? ["Status productie offerte: ", ...params.printItems.map((p) => `- ${p}`)]
+      : ["Status productie offerte: "];
 
-  return [
+  return toBriefingHtml([
     "BRIEFING ONTWERP",
     "-------------------------------------------",
     `Contact klant: ${params.customerName}${params.customer?.email ? ` (${params.customer.email})` : ""}`,
+    "",
     `Dealnummer TL: ${params.dealReference}`,
+    "",
     `Opdracht: ${params.productDescription ?? ">> hier komt de uitleg vd briefing te staan"}`,
     "(Highlights = BOLD & ORANJE) >> strakke deadline / hou rekening met / …",
+    "",
     "Status ontwerp offerte: goedgekeurd",
     `${params.quantity != null ? params.quantity : "x"} uur afgesproken met de klant voor de eerste voorstellen: `,
     `${params.quantity != null ? params.quantity : "x"} uur afgesproken met de klant in totaal: `,
     "In regie: ",
-    productieOfferte,
+    "",
+    ...productieOfferteLines,
+    "",
     "Benaming NAS: ",
+    "",
+    `Telefoonnr: ${params.customer?.phone ?? ""}`,
+    "",
     "Extra info?: ",
-    `(Offertebedrag: ${params.quotationTotal ?? "?"} EUR excl. btw)`,
-  ].join("\n");
+  ]);
 }
 
 function buildWebBriefing(params: {
@@ -227,37 +363,47 @@ function buildWebBriefing(params: {
   customer?: CustomerDetails;
   quantity?: number;
 }) {
-  return [
+  return toBriefingHtml([
     "BRIEFING WEB",
     "-------------------------------------------",
     `Contact klant: ${params.customerName}${params.customer?.email ? ` (${params.customer.email})` : ""}`,
+    "",
     `Dealnummer TL: ${params.dealReference}`,
     `BTW-nummer: ${params.customer?.vatNumber ?? "Enkel nodig bij nieuwe website (privacycharter)"}`,
+    "",
     `Opdracht: ${params.productDescription ?? ">> hier komt de uitleg vd briefing te staan"}`,
     "(Highlights = BOLD & ORANJE) >> strakke deadline / hou rekening met / …",
+    "",
     "Hosting gegevens: ",
     "Deadline live: ",
     "Talen: NL / FR / ENG / …",
+    "",
     "Benaming NAS: ",
+    "",
     "Status offerte: goedgekeurd",
     `${params.quantity != null ? params.quantity : "x"} uur afgesproken met de klant voor de eerste voorstellen: `,
     `${params.quantity != null ? params.quantity : "x"} uur afgesproken met de klant in totaal: `,
     "In regie: ",
+    "",
+    `Telefoonnr: ${params.customer?.phone ?? ""}`,
+    "",
     "Extra info?: ",
-    `(Offertebedrag: ${params.quotationTotal ?? "?"} EUR excl. btw)`,
-  ].join("\n");
+  ]);
 }
 
 function buildDomeinnaamBriefing(params: { customerName: string; dealReference: string; customer?: CustomerDetails }) {
   const c = params.customer;
-  return [
+  return toBriefingHtml([
     "AANKOOP DOMEINNAAM",
     "-------------------------------------------",
     `Contact klant: ${params.customerName}${c?.email ? ` (${c.email})` : ""}`,
+    "",
     `Dealnummer TL: ${params.dealReference}`,
     `Bedrijfsnaam: ${c?.companyName ?? params.customerName}`,
     `BTW-nummer: ${c?.vatNumber ?? ""}`,
+    "",
     "Domeinnaam: ",
+    "",
     `Voornaam: ${c?.firstName ?? ""}`,
     `Naam: ${c?.lastName ?? ""}`,
     `Straat: ${c?.addressLine ?? ""}`,
@@ -267,37 +413,51 @@ function buildDomeinnaamBriefing(params: { customerName: string; dealReference: 
     `E-mail: ${c?.email ?? ""}`,
     `Telefoon: ${c?.phone ?? ""}`,
     `Land: ${c?.country ?? ""}`,
+    "",
     "Taal: NL / FR / ENG / …",
     "Beheer door Castaar: Ja / Nee",
+    "",
+    `Telefoonnr: ${params.customer?.phone ?? ""}`,
+    "",
     "Extra info?: ",
-  ].join("\n");
+  ]);
 }
 
-function buildWebhostingBriefing(params: { customerName: string; dealReference: string }) {
-  return [
+function buildWebhostingBriefing(params: { customerName: string; dealReference: string; customer?: CustomerDetails }) {
+  return toBriefingHtml([
     "AANKOOP WEBHOSTING",
     "-------------------------------------------",
     `Contact klant: ${params.customerName}`,
+    "",
     `Dealnummer TL: ${params.dealReference}`,
+    "",
     "Domeinnaam: ",
     "Datum: ",
     "Beheer door Castaar: Ja / Nee",
+    "",
+    `Telefoonnr: ${params.customer?.phone ?? ""}`,
+    "",
     "Extra info?: ",
-  ].join("\n");
+  ]);
 }
 
-function buildEmailHostingBriefing(params: { customerName: string; dealReference: string }) {
-  return [
+function buildEmailHostingBriefing(params: { customerName: string; dealReference: string; customer?: CustomerDetails }) {
+  return toBriefingHtml([
     "AANKOOP E-MAILHOSTING",
     "-------------------------------------------",
     `Contact klant: ${params.customerName}`,
+    "",
     `Dealnummer TL: ${params.dealReference}`,
+    "",
     "Domeinnaam: ",
     "Datum: ",
     "Inbox: 5GB / 50GB / 100GB",
     "E-mailadressen: ",
+    "",
+    `Telefoonnr: ${params.customer?.phone ?? ""}`,
+    "",
     "Extra info?: ",
-  ].join("\n");
+  ]);
 }
 
 interface BriefingParams {
@@ -310,128 +470,196 @@ interface BriefingParams {
 }
 
 function buildAdvertisingBriefing(params: BriefingParams) {
-  return [
+  return toBriefingHtml([
     "BRIEFING ADVERTISING",
     "-------------------------------------------",
     `Contact klant: ${params.customerName}${params.customer?.email ? ` (${params.customer.email})` : ""}`,
+    "",
     `Dealnummer TL: ${params.dealReference}`,
+    "",
     `Opdracht: ${params.productDescription ?? ">> hier komt de uitleg vd briefing te staan"}`,
     "(Highlights = BOLD & ORANJE) >> strakke deadline / hou rekening met / …",
+    "",
     "Status offerte: goedgekeurd",
     `${params.quantity != null ? params.quantity : "x"} uur afgesproken met de klant voor de eerste voorstellen: `,
     `${params.quantity != null ? params.quantity : "x"} uur afgesproken met de klant in totaal: `,
     "In regie: ",
+    "",
     "Benaming NAS: ",
+    "",
+    `Telefoonnr: ${params.customer?.phone ?? ""}`,
+    "",
     "Extra info?: ",
-  ].join("\n");
+  ]);
 }
 
 function buildDigitalBriefing(params: BriefingParams) {
-  return [
+  return toBriefingHtml([
     "BRIEFING DIGITAL",
     "-------------------------------------------",
     `Contact klant: ${params.customerName}${params.customer?.email ? ` (${params.customer.email})` : ""}`,
+    "",
     `Dealnummer TL: ${params.dealReference}`,
+    "",
     `Opdracht: ${params.productDescription ?? ">> hier komt de uitleg vd briefing te staan"}`,
     "(Highlights = BOLD & ORANJE) >> strakke deadline / hou rekening met / …",
+    "",
     "Status offerte: goedgekeurd",
     `${params.quantity != null ? params.quantity : "x"} uur afgesproken met de klant voor de eerste voorstellen: `,
     `${params.quantity != null ? params.quantity : "x"} uur afgesproken met de klant in totaal: `,
     "In regie: ",
+    "",
     "Benaming NAS: ",
+    "",
+    `Telefoonnr: ${params.customer?.phone ?? ""}`,
+    "",
     "Extra info?: ",
-  ].join("\n");
+  ]);
 }
 
 function buildCopyBriefing(params: BriefingParams) {
-  return [
+  return toBriefingHtml([
     "BRIEFING COPY",
     "-------------------------------------------",
     `Contact klant: ${params.customerName}${params.customer?.email ? ` (${params.customer.email})` : ""}`,
+    "",
     `Dealnummer TL: ${params.dealReference}`,
     "Contact copy: ",
+    "",
     `Opdracht: ${params.productDescription ?? ">> hier komt de uitleg vd briefing te staan"}`,
     "(Highlights = BOLD & ORANJE) >> strakke deadline / hou rekening met / …",
+    "",
     "Taal: NL / FR / ENG / …",
+    "",
     "Status offerte: goedgekeurd",
     `${params.quantity != null ? params.quantity : "x"} uur afgesproken in totaal met de klant: `,
+    "",
     "Benaming NAS: ",
+    "",
+    `Telefoonnr: ${params.customer?.phone ?? ""}`,
+    "",
     "Extra info?: ",
-  ].join("\n");
+  ]);
 }
 
 function buildSocialAboBriefing(params: BriefingParams) {
-  return [
+  return toBriefingHtml([
     "BRIEFING SOCIAL (abonnement)",
     "-------------------------------------------",
     `Contact klant: ${params.customerName}${params.customer?.email ? ` (${params.customer.email})` : ""}`,
+    "",
     `Dealnummer TL: ${params.dealReference}`,
+    "",
     `Opdracht: ${params.productDescription ?? ">> hier komt de uitleg vd briefing te staan"}`,
+    "",
     "Eén visual: 1080 x 1440 px",
     "Meerdere visuals: in 1080 x 1440 px én 1080 x 1080 px",
     "Opvolgende visuals: voor LinkedIn ook nodig in PDF-formaat (vanaf meer dan 2 visuals)",
+    "",
     "In SoMe abo: Ja",
     "Abonnement offerte: goedgekeurd",
     `x aantal post's per maand. ${params.quantity != null ? params.quantity : "x"} uur ontwerp afgesproken per maand: `,
+    "",
     "Benaming NAS: ",
-  ].join("\n");
+  ]);
 }
 
 function buildSocialExtraBriefing(params: BriefingParams) {
-  return [
+  return toBriefingHtml([
     "BRIEFING SOCIAL (extra post)",
     "-------------------------------------------",
     `Contact klant: ${params.customerName}${params.customer?.email ? ` (${params.customer.email})` : ""}`,
+    "",
     `Dealnummer TL: ${params.dealReference}`,
+    "",
     `Opdracht: ${params.productDescription ?? ">> hier komt de uitleg vd briefing te staan"}`,
+    "",
     "Eén visual: 1080 x 1440 px",
     "Meerdere visuals: in 1080 x 1440 px én 1080 x 1080 px",
     "Opvolgende visuals: voor LinkedIn ook nodig in PDF-formaat (vanaf meer dan 2 visuals)",
+    "",
     "In SoMe abo: Nee",
     "Status offerte: goedgekeurd",
     `${params.quantity != null ? params.quantity : "x"} uur afgesproken met de klant voor de eerste voorstellen: `,
     `${params.quantity != null ? params.quantity : "x"} uur afgesproken met de klant in totaal: `,
     "In regie: ",
+    "",
     "Benaming NAS: ",
-  ].join("\n");
+  ]);
 }
 
 function buildProductieInternFolieBriefing(params: BriefingParams) {
-  return [
+  return toBriefingHtml([
     "BRIEFING PRODUCTIE INTERN (folie)",
     "-------------------------------------------",
     `Contact klant: ${params.customerName}${params.customer?.email ? ` (${params.customer.email})` : ""}`,
+    "",
     `Opdracht: ${params.productDescription ?? ">> hier komt de uitleg vd briefing te staan"}`,
     "(Highlights = BOLD & ORANJE) >> strakke deadline / hou rekening met / herstelling / …",
+    "",
     "Info belettering: ",
     "Snijfolie: ",
     "Printfolie: ",
+    "",
     "Afhandeling: ",
     "Afwerking: ",
+    "",
     "Locatie belettering / plaatsing: Werkplaats / Tubize / In de garage / Bij klant",
     "Levering: Afhaling door klant / Meenemen bij klant / Verzenden naar klant",
+    "",
     "Benaming NAS: ",
+    "",
+    `Telefoonnr: ${params.customer?.phone ?? ""}`,
+    "",
     "Extra info?: ",
-  ].join("\n");
+  ]);
 }
 
 function buildProductieInternNietFolieBriefing(params: BriefingParams) {
-  return [
+  return toBriefingHtml([
     "BRIEFING PRODUCTIE INTERN",
     "-------------------------------------------",
     `Contact klant: ${params.customerName}${params.customer?.email ? ` (${params.customer.email})` : ""}`,
+    "",
     `Opdracht: ${params.productDescription ?? ">> hier komt de uitleg vd briefing te staan"}`,
     "(Highlights = BOLD & ORANJE) >> strakke deadline / hou rekening met / herstelling / …",
+    "",
     "Info bedrukking: ",
     "Aantal stuks: ",
     "Formaat: B x H mm",
+    "",
     "Afhandeling: ",
     "Afwerking: ",
+    "",
     "Locatie belettering / plaatsing: Werkplaats / Tubize / In de garage / Bij klant",
     "Levering: Afhaling door klant / Meenemen bij klant / Verzenden naar klant",
+    "",
     "Benaming NAS: ",
+    "",
+    `Telefoonnr: ${params.customer?.phone ?? ""}`,
+    "",
     "Extra info?: ",
-  ].join("\n");
+  ]);
+}
+
+function buildFotoVideoBriefing(params: BriefingParams) {
+  // Placeholder-template: naamgeving/structuur voor Foto & Video nog te bevestigen.
+  return toBriefingHtml([
+    "BRIEFING FOTO/VIDEO (voorlopig)",
+    "-------------------------------------------",
+    `Contact klant: ${params.customerName}${params.customer?.email ? ` (${params.customer.email})` : ""}`,
+    "",
+    `Dealnummer TL: ${params.dealReference}`,
+    "",
+    `Opdracht: ${params.productDescription ?? ">> hier komt de uitleg vd briefing te staan"}`,
+    `${params.quantity != null ? params.quantity : "x"} uur afgesproken met de klant: `,
+    "",
+    "Benaming NAS: ",
+    "",
+    `Telefoonnr: ${params.customer?.phone ?? ""}`,
+    "",
+    "Extra info?: ",
+  ]);
 }
 
 const BRIEFING_BUILDERS: Record<Exclude<BriefingKind, "web" | "ontwerp">, (params: BriefingParams) => string> = {
@@ -445,6 +673,7 @@ const BRIEFING_BUILDERS: Record<Exclude<BriefingKind, "web" | "ontwerp">, (param
   social_extra: buildSocialExtraBriefing,
   productie_intern_folie: buildProductieInternFolieBriefing,
   productie_intern_nietfolie: buildProductieInternNietFolieBriefing,
+  fotovideo: buildFotoVideoBriefing,
 };
 
 // Klant ophalen op basis van deal.lead.customer (kan een company of contact zijn).
@@ -501,6 +730,224 @@ async function resolveCustomerDetails(
   return {};
 }
 
+// Vaste sjabloonzin die op zowat elke offerte staat (geldigheidsclausule) —
+// géén echte opmerking, altijd wegfilteren vóór we iets vergelijken/posten.
+const BOILERPLATE_QUOTATION_TEXT = /deze offerte is 7 dagen geldig vanaf[^.\n]*\.?/gi;
+
+function stripBoilerplate(text: string): string {
+  return text
+    .replace(BOILERPLATE_QUOTATION_TEXT, "")
+    .replace(/<[^>]+>/g, "") // eventuele HTML-tags (CloudSign-tekst komt soms als HTML binnen)
+    .replace(/\n{2,}/g, "\n")
+    .trim();
+}
+
+// Teamleader heeft geen "quotation.updated"-webhook — enkel "deal.updated" bestaat.
+// Die vuurt bij élke wijziging aan de deal, dus we filteren hier zelf: enkel iets
+// doen als (a) de offerte al verwerkt is via deal.won, en (b) het vrije "text"-veld
+// van de offerte (waar opmerkingen/CloudSign-feedback in terechtkomen) gewijzigd is
+// t.o.v. de vorige keer. Bij een wijziging: nieuwe update op het bestaande Monday-item.
+async function handleDealUpdated(req: NextRequest, dealId: string, account: TeamleaderAccount) {
+  const secretParam = req.nextUrl.searchParams.get("secret");
+  if (!process.env.WEBHOOK_SECRET || secretParam !== process.env.WEBHOOK_SECRET) {
+    console.warn("[teamleader/webhook] deal.updated: ongeldige/ontbrekende secret, geweigerd.");
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  }
+
+  try {
+    const accessToken = await getValidAccessToken(account);
+    const deal = await getDeal(accessToken, dealId);
+    const quotationId: string | undefined = deal?.quotations?.[0]?.id;
+    if (!quotationId) {
+      return NextResponse.json({ received: true, skipped: "geen offerte gekoppeld" });
+    }
+
+    const processed = await getProcessedQuotation(quotationId);
+    if (!processed) {
+      return NextResponse.json({ received: true, skipped: "offerte nog niet verwerkt via deal.won" });
+    }
+
+    const quotation = await getQuotation(accessToken, quotationId);
+    const rawText = (quotation?.text ?? "").trim();
+
+    if (rawText === (processed.lastRemark ?? "")) {
+      return NextResponse.json({ received: true, skipped: "geen wijziging in offerte-tekst" });
+    }
+
+    // lastRemark bijwerken gebeurt hieronder ongeacht of er een echte opmerking
+    // overblijft na het strippen — zo vergelijken we bij de volgende wijziging
+    // weer tegen de volledige raw tekst, niet tegen een al-gestripte versie.
+    const remark = stripBoilerplate(rawText);
+
+    if (!remark) {
+      await updateQuotationRemark(quotationId, rawText);
+      return NextResponse.json({ received: true, skipped: "enkel standaardtekst, geen echte opmerking" });
+    }
+
+    console.log(`[teamleader/webhook] Nieuwe opmerking op offerte ${quotationId}:`, remark);
+
+    const responsibleUserId: string | undefined = deal?.responsible_user?.id;
+    let mondayApiToken: string | undefined;
+    if (responsibleUserId) {
+      mondayApiToken = (await getMondayTokenForTeamleaderUser(responsibleUserId)) ?? undefined;
+    }
+
+    const updateText = toBriefingHtml(["NIEUWE OPMERKING OP OFFERTE", escapeHtml(remark)]);
+    for (const itemId of processed.mondayItemIds) {
+      try {
+        await createMondayUpdate(itemId, updateText, mondayApiToken);
+      } catch (err) {
+        console.error(`[teamleader/webhook] Opmerking posten op item ${itemId} mislukt:`, err);
+      }
+    }
+
+    await updateQuotationRemark(quotationId, rawText);
+
+    return NextResponse.json({ received: true, remarkPosted: true, itemIds: processed.mondayItemIds });
+  } catch (err) {
+    console.error(`[teamleader/webhook] deal.updated verwerking mislukt voor deal ${dealId}:`, err);
+    return NextResponse.json({ error: "Verwerking mislukt", details: `${err}` }, { status: 500 });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Stiksel (zusterbedrijf, eigen Teamleader-account): een gewonnen deal wordt
+// precies 1 item op het TEXTIEL-bord, met alle offerteregels (kledij, aantallen,
+// bedrukking) als lijst in de briefing — geen board-mapping per regel zoals bij
+// Castaar. Template: "Stiksel - Briefing textiel" op het BRIEFING TEMPLATES-bord.
+// ---------------------------------------------------------------------------
+const TEXTIEL_ACCOUNT_COLUMN = "person";
+
+function buildStikselBriefing(params: {
+  customerName: string;
+  dealReference: string;
+  customer?: CustomerDetails;
+  lines: string[];
+}) {
+  return toBriefingHtml([
+    "BRIEFING STIKSEL",
+    "-------------------------------------------",
+    `Contact klant: ${params.customerName}${params.customer?.email ? ` (${params.customer.email})` : ""}`,
+    "",
+    "Offerteregels: ",
+    ...(params.lines.length > 0 ? params.lines.map((l) => `- ${l}`) : ["- (geen regels gevonden)"]),
+    "",
+    "Uitleg bedrukking: verduidelijken indien opsplitsing technieken / kleuren borduurdraad",
+    "",
+    "Benaming NAS: ",
+    "",
+    `Dealnummer Teamleader: ${params.dealReference}`,
+    "",
+    `Telefoonnr: ${params.customer?.phone ?? ""}`,
+    "-------------------------------------------",
+  ]);
+}
+
+async function handleStikselDealWon(req: NextRequest, dealId: string) {
+  const secretParam = req.nextUrl.searchParams.get("secret");
+  if (!process.env.WEBHOOK_SECRET || secretParam !== process.env.WEBHOOK_SECRET) {
+    console.warn("[teamleader/webhook] stiksel deal.won: ongeldige/ontbrekende secret, geweigerd.");
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  }
+
+  const boardId = process.env.MONDAY_BOARD_TEXTIEL;
+  const groupId = process.env.MONDAY_GROUP_TEXTIEL;
+  if (!boardId || !groupId) {
+    console.error("[teamleader/webhook] MONDAY_BOARD_TEXTIEL / MONDAY_GROUP_TEXTIEL niet gezet.");
+    return NextResponse.json({ error: "Server niet correct geconfigureerd" }, { status: 500 });
+  }
+
+  try {
+    const accessToken = await getValidAccessToken("stiksel");
+    console.log(`[teamleader/webhook] Stiksel-deal ${dealId} ophalen bij Teamleader...`);
+    const deal = await getDeal(accessToken, dealId);
+
+    const quotationId: string | undefined = deal?.quotations?.[0]?.id;
+    if (!quotationId) {
+      console.error(`[teamleader/webhook] Stiksel-deal ${dealId} heeft geen gekoppelde offerte.`);
+      return NextResponse.json({ error: "Geen offerte gekoppeld aan deze deal" }, { status: 422 });
+    }
+
+    if (await isQuotationProcessed(quotationId)) {
+      console.log(`[teamleader/webhook] Stiksel-offerte ${quotationId} is al verwerkt, sla over.`);
+      return NextResponse.json({ received: true, skipped: "already processed" });
+    }
+
+    const quotation = await getQuotation(accessToken, quotationId);
+    const lineItems = extractLineItems(quotation);
+    const { name: customerName, details: customerDetails } = await resolveCustomerDetails(accessToken, deal);
+    const dealReference = deal?.reference ?? dealId;
+
+    const responsibleUserId: string | undefined = deal?.responsible_user?.id;
+    let mondayApiToken: string | undefined;
+    let mondayUserId: string | undefined;
+    if (responsibleUserId) {
+      try {
+        mondayApiToken = (await getMondayTokenForTeamleaderUser(responsibleUserId)) ?? undefined;
+        if (mondayApiToken) mondayUserId = await getMe(mondayApiToken);
+      } catch (err) {
+        console.error(`[teamleader/webhook] Kon Monday-gebruiker voor ${responsibleUserId} niet bepalen:`, err);
+      }
+    }
+
+    console.log("[teamleader/webhook] Stiksel opgehaalde data:", {
+      dealTitle: deal?.title,
+      dealReference,
+      customerName,
+      lineItems,
+      heeftEigenMondayToken: !!mondayApiToken,
+    });
+
+    if (process.env.WEBHOOK_LOG_ONLY === "true") {
+      console.log("[teamleader/webhook] WEBHOOK_LOG_ONLY actief, geen Monday-item aangemaakt.");
+      return NextResponse.json({ received: true, logOnly: true, account: "stiksel", customerName, lineItems });
+    }
+
+    if (!customerName) {
+      console.error("[teamleader/webhook] Kon geen klantnaam bepalen (Stiksel).");
+      return NextResponse.json({ error: "Geen klantnaam gevonden" }, { status: 422 });
+    }
+
+    const itemName = deal?.title
+      ? `${customerName.toUpperCase()} - ${deal.title}`
+      : `${customerName.toUpperCase()} - Textiel`;
+    const columnValues = mondayUserId
+      ? { [TEXTIEL_ACCOUNT_COLUMN]: { personsAndTeams: [{ id: Number(mondayUserId), kind: "person" }] } }
+      : undefined;
+
+    console.log(`[teamleader/webhook] TEXTIEL-item '${itemName}' aanmaken op board ${boardId}, groep ${groupId}...`);
+    const result = await createMondayItem({ boardId, groupId, itemName, columnValues }, mondayApiToken);
+    const mondayItemId: string | undefined = result?.create_item?.id;
+    if (!mondayItemId) {
+      return NextResponse.json({ error: "Monday-item niet aangemaakt" }, { status: 502 });
+    }
+
+    const lines = lineItems.map((i) => {
+      const desc = escapeHtml(i.description);
+      return i.quantity != null ? `${i.quantity} x ${desc}` : desc;
+    });
+    const briefingText = buildStikselBriefing({
+      customerName: escapeHtml(customerName),
+      dealReference,
+      customer: sanitizeCustomerForHtml(customerDetails),
+      lines,
+    });
+
+    try {
+      await createMondayUpdate(mondayItemId, briefingText, mondayApiToken);
+    } catch (err) {
+      console.error(`[teamleader/webhook] Stiksel-briefing plaatsen mislukt (item wel aangemaakt):`, err);
+    }
+
+    await markQuotationProcessed(quotationId, mondayItemId, boardId, (quotation?.text ?? "").trim() || null);
+
+    return NextResponse.json({ received: true, account: "stiksel", createdItems: [{ itemId: mondayItemId, boardId }] });
+  } catch (err) {
+    console.error(`[teamleader/webhook] Verwerking van Stiksel-deal ${dealId} mislukt:`, err);
+    return NextResponse.json({ error: "Verwerking mislukt", details: `${err}` }, { status: 500 });
+  }
+}
+
 export async function POST(req: NextRequest) {
   // --- 0. Altijd loggen, ook vóór secret-check, zodat je tijdens setup kan
   // zien wat Teamleader precies binnenstuurt. ---
@@ -521,14 +968,31 @@ export async function POST(req: NextRequest) {
   const eventType = body?.type;
   const dealId: string | undefined = body?.subject?.id;
 
+  if (!dealId) {
+    console.error("[teamleader/webhook] Geen deal-ID gevonden in webhook payload.");
+    return NextResponse.json({ error: "Geen deal-ID in payload" }, { status: 400 });
+  }
+
+  // Elk Teamleader-account registreert zijn webhook met ?account=... in de URL
+  // (Castaar zonder parameter, voor de bestaande registratie).
+  const account = parseAccount(req.nextUrl.searchParams.get("account"));
+  if (!account) {
+    console.warn("[teamleader/webhook] Onbekend account in webhook-URL, geweigerd.");
+    return NextResponse.json({ error: "Onbekend account" }, { status: 400 });
+  }
+
+  if (eventType === "deal.updated") {
+    return handleDealUpdated(req, dealId, account);
+  }
+
   if (eventType && eventType !== "deal.won") {
     console.log(`[teamleader/webhook] Event type '${eventType}' genegeerd (verwacht: deal.won).`);
     return NextResponse.json({ received: true, skipped: "wrong event type" });
   }
 
-  if (!dealId) {
-    console.error("[teamleader/webhook] Geen deal-ID gevonden in webhook payload.");
-    return NextResponse.json({ error: "Geen deal-ID in payload" }, { status: 400 });
+  // Vanaf hier is het een deal.won. Stiksel heeft een eigen, eenvoudiger flow.
+  if (account === "stiksel") {
+    return handleStikselDealWon(req, dealId);
   }
 
   let quotationId: string | undefined;
@@ -563,6 +1027,7 @@ export async function POST(req: NextRequest) {
     // Staat die niet gekoppeld via /link-monday, dan valt terug op het gedeelde MONDAY_API_TOKEN.
     const responsibleUserId: string | undefined = deal?.responsible_user?.id;
     let mondayApiToken: string | undefined;
+    let mondayUserId: string | undefined;
     let responsibleUserName: string | undefined;
     if (responsibleUserId) {
       try {
@@ -570,6 +1035,9 @@ export async function POST(req: NextRequest) {
         responsibleUserName =
           [responsibleUser?.first_name, responsibleUser?.last_name].filter(Boolean).join(" ") || undefined;
         mondayApiToken = (await getMondayTokenForTeamleaderUser(responsibleUserId)) ?? undefined;
+        if (mondayApiToken) {
+          mondayUserId = await getMe(mondayApiToken);
+        }
       } catch (err) {
         console.error(`[teamleader/webhook] Kon dealeigenaar ${responsibleUserId} niet ophalen:`, err);
       }
@@ -578,6 +1046,7 @@ export async function POST(req: NextRequest) {
       responsibleUserId,
       responsibleUserName,
       heeftEigenMondayToken: !!mondayApiToken,
+      mondayUserId,
     });
     const quotationTotal = quotation?.total?.tax_exclusive?.amount;
 
@@ -628,13 +1097,30 @@ export async function POST(req: NextRequest) {
     // "PRINT" — andere varianten nog te bevestigen.
     const isPrintSection = (title: string) => title.toLowerCase().includes("print");
     const printItems = lineItems.filter((i) => isPrintSection(i.sectionTitle)).map((i) => i.description);
-    const itemsToProcess = lineItems.filter((i) => !isPrintSection(i.sectionTitle));
+    const nonPrintItems = lineItems.filter((i) => !isPrintSection(i.sectionTitle));
 
     if (printItems.length > 0) {
       console.log(`[teamleader/webhook] PRINT-regels (geen eigen item, enkel in briefing):`, printItems);
     }
 
+    // Plugin-regels ("Plugin website: ...") worden geen eigen item, maar een
+    // subitem op het hoofd-website-item van dezelfde offerte. Eerst alle
+    // andere regels verwerken (zodat het hoofd-item al bestaat), dan de plugins.
+    const isPluginLine = (desc: string) => resolveBoardForProduct(desc)?.isPlugin === true;
+    const itemsToProcess = nonPrintItems.filter((i) => !isPluginLine(i.description));
+    const pluginItems = nonPrintItems.filter((i) => isPluginLine(i.description));
+
     const createdItems: { itemId: string; boardId: string }[] = [];
+    let mainWebsiteItemId: string | undefined;
+
+    // Bij precies 1 ontwerp-item in de offerte is er geen ambiguïteit: alle
+    // PRINT-regels horen daarbij, ongeacht of de woorden overeenkomen (bv.
+    // "Ontwerp: cutcontour" + PRINT-regel "reclamebord" horen samen). Enkel bij
+    // meerdere ontwerp-items (bv. roll-up + brochure) is keyword-matching nodig
+    // om te bepalen welke PRINT-regel bij welk ontwerp-item hoort.
+    const ontwerpItemCount = itemsToProcess.filter(
+      (i) => resolveBoardForProduct(i.description)?.briefingKinds.includes("ontwerp")
+    ).length;
 
     for (const { description: productDescription, quantity } of itemsToProcess) {
       const boardMatch = withBoardId(resolveBoardForProduct(productDescription));
@@ -645,13 +1131,42 @@ export async function POST(req: NextRequest) {
         continue;
       }
 
-      const itemName = `${customerName.toUpperCase()} - ${boardMatch.projectType}`;
+      // Naamgeving per categorie (feedback van account-team):
+      // - Ontwerp: al opdracht-specifiek (projectType = "Flyer", "Logo", ...) -> KLANT - OPDRACHT
+      // - Advertising/Digital/Social: KLANT - OPDRACHT (geen categorie-label in de naam)
+      // - Copy: KLANT - OPDRACHT - COPY (categorie-label helemaal achteraan)
+      // - Website/Domeinnaam/Webhosting/E-mailhosting: KLANT - CATEGORIE - OPDRACHT (ongewijzigd)
+      const isOntwerp = boardMatch.briefingKinds.includes("ontwerp");
+      const isCopy = boardMatch.briefingKinds.includes("copy");
+      const isNoLabelCategory = ["advertising", "digital", "social_abo", "social_extra", "fotovideo"].some((k) =>
+        boardMatch.briefingKinds.includes(k as BriefingKind)
+      );
+      const opdrachtNaam = extractOpdrachtNaam(productDescription);
+      const klant = customerName.toUpperCase();
+      let itemName: string;
+      if (isOntwerp || !opdrachtNaam) {
+        itemName = `${klant} - ${boardMatch.projectType}`;
+      } else if (isCopy) {
+        itemName = `${klant} - ${opdrachtNaam} - COPY`;
+      } else if (isNoLabelCategory) {
+        itemName = `${klant} - ${opdrachtNaam}`;
+      } else {
+        itemName = `${klant} - ${boardMatch.projectType} - ${opdrachtNaam}`;
+      }
 
-      // OFFERTE-kolom = aantal uren/eenheden van de offerteregel (enkel Websites-bord heeft deze kolom).
-      const columnValues =
-        boardMatch.boardId === process.env.MONDAY_BOARD_WEBSITES && quantity != null
-          ? { [WEBSITES_OFFERTE_COLUMN_ID]: quantity }
-          : undefined;
+      // OFFERTE-kolom = aantal uren/eenheden van de offerteregel (kolom-ID/type verschilt per board).
+      // ACCOUNT-kolom = de dealeigenaar, als die een gekoppeld Monday-account
+      // heeft via /link-monday (kolom-ID verschilt ook per board: "person" vs "mensen").
+      const columnValuesObj: Record<string, unknown> = {};
+      const offerteColumn = OFFERTE_COLUMN_BY_BOARD[boardMatch.boardEnvVar];
+      if (offerteColumn && quantity != null) {
+        columnValuesObj[offerteColumn.id] = offerteColumn.type === "text" ? String(quantity) : quantity;
+      }
+      const accountColumnId = ACCOUNT_COLUMN_BY_BOARD[boardMatch.boardEnvVar];
+      if (accountColumnId && mondayUserId) {
+        columnValuesObj[accountColumnId] = { personsAndTeams: [{ id: Number(mondayUserId), kind: "person" }] };
+      }
+      const columnValues = Object.keys(columnValuesObj).length > 0 ? columnValuesObj : undefined;
 
       console.log(
         `[teamleader/webhook] Item '${itemName}' aanmaken op board ${boardMatch.boardId}, groep ${boardMatch.groupId}, kolommen: ${JSON.stringify(columnValues)}...`
@@ -670,15 +1185,31 @@ export async function POST(req: NextRequest) {
       console.log(`[teamleader/webhook] Monday item aangemaakt: ${mondayItemId}`);
 
       if (mondayItemId) {
-        const fullParams = { customerName, dealReference, productDescription, quotationTotal, customer: customerDetails, quantity };
+        // Briefing-body is HTML (Monday's create_update ondersteunt <b>/<br>), dus
+        // externe tekst (klantnaam, offerte-omschrijving, ...) hier html-escapen.
+        const fullParams = {
+          customerName: escapeHtml(customerName),
+          dealReference,
+          productDescription: escapeHtml(productDescription),
+          quotationTotal,
+          customer: sanitizeCustomerForHtml(customerDetails),
+          quantity,
+        };
+        // Enkel de print-regels die bij DIT ontwerp-item horen (bv. enkel de
+        // roll-up-regel bij "Ontwerp: roll-up"), niet alle print-regels van de offerte.
+        const matchedPrintItems = isOntwerp
+          ? (ontwerpItemCount <= 1 ? printItems : matchPrintItemsForOntwerp(printItems, boardMatch.projectType)).map(
+              (p) => escapeHtml(p)
+            )
+          : [];
 
         const briefingText = boardMatch.briefingKinds
           .map((kind) => {
             if (kind === "web") return buildWebBriefing(fullParams);
-            if (kind === "ontwerp") return buildOntwerpBriefing({ ...fullParams, printItems });
+            if (kind === "ontwerp") return buildOntwerpBriefing({ ...fullParams, printItems: matchedPrintItems });
             return BRIEFING_BUILDERS[kind](fullParams);
           })
-          .join("\n\n");
+          .join("<br><br>");
 
         try {
           await createMondayUpdate(mondayItemId, briefingText, mondayApiToken);
@@ -693,7 +1224,48 @@ export async function POST(req: NextRequest) {
         }
 
         createdItems.push({ itemId: mondayItemId, boardId: boardMatch.boardId });
+        if (!mainWebsiteItemId && boardMatch.briefingKinds.includes("web")) {
+          mainWebsiteItemId = mondayItemId;
+        }
       }
+    }
+
+    // --- 5b. Plugin-regels als subitem op het hoofd-website-item ---
+    for (const { description: productDescription, quantity } of pluginItems) {
+      const boardMatch = withBoardId(resolveBoardForProduct(productDescription));
+      if (!boardMatch) continue;
+
+      const subitemName = extractOpdrachtNaam(productDescription) ?? "Plugin";
+
+      if (mainWebsiteItemId) {
+        // Subitem-boards hebben andere kolommen dan het hoofdbord (geen OFFERTE-kolom
+        // hier) — dus geen columnValues meesturen, enkel de naam.
+        console.log(`[teamleader/webhook] Subitem '${subitemName}' aanmaken op item ${mainWebsiteItemId}...`);
+        try {
+          const subResult = await createMondaySubitem(mainWebsiteItemId, subitemName, undefined, mondayApiToken);
+          console.log(`[teamleader/webhook] Subitem aangemaakt: ${subResult?.create_subitem?.id}`);
+        } catch (err) {
+          console.error(`[teamleader/webhook] Subitem aanmaken mislukt voor '${subitemName}':`, err);
+        }
+        continue;
+      }
+
+      // Geen hoofd-website-item in deze offerte -> fallback: gewoon top-level item.
+      console.log(
+        `[teamleader/webhook] Geen hoofd-website-item gevonden, '${subitemName}' als los item aanmaken.`
+      );
+      const offerteColumn = OFFERTE_COLUMN_BY_BOARD[boardMatch.boardEnvVar];
+      const fallbackColumnValues =
+        offerteColumn && quantity != null
+          ? { [offerteColumn.id]: offerteColumn.type === "text" ? String(quantity) : quantity }
+          : undefined;
+      const itemName = `${customerName.toUpperCase()} - Website - ${subitemName}`;
+      const result = await createMondayItem(
+        { boardId: boardMatch.boardId, groupId: boardMatch.groupId, itemName, columnValues: fallbackColumnValues },
+        mondayApiToken
+      );
+      const mondayItemId = result?.create_item?.id;
+      if (mondayItemId) createdItems.push({ itemId: mondayItemId, boardId: boardMatch.boardId });
     }
 
     if (createdItems.length === 0) {
@@ -710,7 +1282,8 @@ export async function POST(req: NextRequest) {
     await markQuotationProcessed(
       quotationId,
       createdItems.map((i) => i.itemId).join(","),
-      createdItems.map((i) => i.boardId).join(",")
+      createdItems.map((i) => i.boardId).join(","),
+      (quotation?.text ?? "").trim() || null
     );
 
     return NextResponse.json({ received: true, createdItems });

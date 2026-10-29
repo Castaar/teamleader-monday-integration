@@ -1,7 +1,8 @@
 -- Run dit eenmalig tegen je Postgres database (Vercel Postgres / Neon).
 -- bv. via: psql "$DATABASE_URL" -f sql/schema.sql
 
--- id is altijd 1: we houden maar 1 rij tokens bij (1 Teamleader-account gekoppeld).
+-- 1 rij per gekoppeld Teamleader-account: id 1 = Castaar, id 2 = Stiksel
+-- (zie TEAMLEADER_ACCOUNTS in src/lib/accounts.ts).
 CREATE TABLE IF NOT EXISTS teamleader_tokens (
   id INTEGER PRIMARY KEY,
   access_token TEXT NOT NULL,
@@ -14,7 +15,10 @@ CREATE TABLE IF NOT EXISTS processed_quotations (
   quotation_id TEXT PRIMARY KEY,
   monday_item_id TEXT,
   monday_board_id TEXT,
-  processed_at TIMESTAMPTZ NOT NULL DEFAULT now()
+  processed_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  -- Laatst gesynct "text"-veld van de offerte, om nadien toegevoegde
+  -- opmerkingen (via deal.updated) te detecteren en als update door te sturen.
+  last_remark TEXT
 );
 
 -- Koppelt een Teamleader-gebruiker aan zijn eigen persoonlijke Monday API-token,
