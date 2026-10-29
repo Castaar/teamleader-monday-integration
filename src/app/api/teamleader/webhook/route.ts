@@ -71,6 +71,8 @@ type BriefingKind =
 // "Codering: ..." producten (website, aanpassing, domeinnaam, webhosting,
 // e-mailhosting) gaan naar het Websites-bord, elk met hun eigen template.
 // Volgorde is belangrijk: meest specifieke match eerst.
+// Elke categorie herkent ook de Franse omschrijving (FR-offertes), en ":" mag
+// voorafgegaan worden door een spatie ("Création graphique : ...").
 // ---------------------------------------------------------------------------
 function resolveBoardForProduct(
   productDescription: string | undefined
@@ -78,9 +80,10 @@ function resolveBoardForProduct(
   if (!productDescription) return null;
   const desc = productDescription.trim().toLowerCase();
 
-  const hasDomain = /domeinnaam/.test(desc);
-  const hasWebhosting = /webhosting/.test(desc);
-  const hasEmailHosting = /e-?mail\s?hosting/.test(desc);
+  // NL / FR: nom de domaine, hébergement web/site, hébergement e-mail/messagerie.
+  const hasDomain = /domeinnaam|nom de domaine/.test(desc);
+  const hasWebhosting = /webhosting|h[ée]bergement (web|du site|de site|site)/.test(desc);
+  const hasEmailHosting = /e-?mail\s?hosting|h[ée]bergement (e-?mail|mail|de messagerie|messagerie)/.test(desc);
 
   if (hasDomain || hasWebhosting || hasEmailHosting) {
     const kinds: Array<"domeinnaam" | "webhosting" | "emailhosting"> = [];
@@ -99,7 +102,7 @@ function resolveBoardForProduct(
     };
   }
 
-  if (/^plugin website:/.test(desc)) {
+  if (/^(plugin website|plugin site (web|internet)|extension site (web|internet))\s*:/.test(desc)) {
     // Plugin-regels worden geen eigen item, maar een subitem op het hoofd-website-item
     // van dezelfde offerte (zie POST-handler).
     return {
@@ -110,11 +113,13 @@ function resolveBoardForProduct(
     };
   }
 
-  if (/codering/.test(desc)) {
+  // FR: "Codage : ...", "Programmation : ...", "Développement web/site".
+  if (/codering|^(codage|programmation)\s*:|d[ée]veloppement (web|du site|de site|site)/.test(desc)) {
     return { boardEnvVar: "MONDAY_BOARD_WEBSITES", projectType: "Website", briefingKinds: ["web"] };
   }
 
-  if (/ontwerp/.test(desc)) {
+  // FR: "Création graphique : Stickers ..." (bv. REV-IMMO), "Conception graphique", "Graphisme".
+  if (/ontwerp|cr[ée]ation graphique|conception graphique|design graphique|graphisme/.test(desc)) {
     return {
       boardEnvVar: "MONDAY_BOARD_ONTWERP",
       projectType: extractOntwerpSubType(productDescription),
@@ -122,7 +127,7 @@ function resolveBoardForProduct(
     };
   }
 
-  // Motion design hoort bij het Foto/Video/Motion Design-bord, niet Ontwerp.
+  // Motion design hoort bij het Foto/Video/Motion Design-bord, niet Ontwerp (NL = FR).
   if (/motion design/.test(desc)) {
     return {
       boardEnvVar: "MONDAY_BOARD_FOTOVIDEO",
@@ -131,24 +136,39 @@ function resolveBoardForProduct(
     };
   }
 
-  if (/advertising/.test(desc)) {
+  // Social media ads (NL + FR "publicité(s) sur les réseaux sociaux") eerst, zodat
+  // een FR "Publicité : réseaux sociaux" niet bij Advertising belandt.
+  const isSocialAds =
+    /social media ads|\bsome[\s-]?ads\b|publicit[ée]s?\s*(sur les |sur |:\s*)?(r[ée]seaux sociaux|m[ée]dias sociaux|social media)|ads (r[ée]seaux|m[ée]dias) sociaux/.test(
+      desc
+    );
+
+  if (!isSocialAds && /advertising|^publicit[ée]s?\s*:/.test(desc)) {
     return { boardEnvVar: "MONDAY_BOARD_ADVERTISING", projectType: "Advertising", briefingKinds: ["advertising"] };
   }
 
   // Digital: SEO, Google Ads/Analytics/My Business, conversietracking, mailing, websitestructuur,
   // social media ads ("SoMe ads" ook, bv. "Copywriting: SoMe ads (project X)" hoort bij Digital, niet Copy).
-  if (/seo|geo\)|google ads|google analytics|google my business|conversietracking|mailing:|websitestructuur|social media ads|\bsome[\s-]?ads\b/.test(desc)) {
+  // FR: référencement, suivi des conversions, e-mailing, structure du site.
+  if (
+    isSocialAds ||
+    /seo|geo\)|google ads|google analytics|google my business|conversietracking|mailing\s*:|websitestructuur|r[ée]f[ée]rencement|suivi (des |de )?conversions?|tracking (des |de )?conversions?|structure (du |de )?site/.test(
+      desc
+    )
+  ) {
     return { boardEnvVar: "MONDAY_BOARD_DIGITAL", projectType: "Digital", briefingKinds: ["digital"] };
   }
 
-  if (/^\(seo en geo\) copywriting|copywriting/.test(desc)) {
+  // FR: "Rédaction : ...", "Rédactionnel".
+  if (/copywriting|^r[ée]daction/.test(desc)) {
     return { boardEnvVar: "MONDAY_BOARD_COPY", projectType: "Copy", briefingKinds: ["copy"] };
   }
 
   // Social media: onderhoud/opstart = abonnement, extra posts/startmeeting = losse post.
   // ("social media ads:" hoort bij Digital, hierboven al afgevangen.)
-  if (/^social media:/.test(desc)) {
-    const isAbo = /onderhoud|opstart/.test(desc);
+  // FR: "Réseaux sociaux : gestion/maintenance/lancement/démarrage/mise en place/abonnement" = abo.
+  if (/^(social media|r[ée]seaux sociaux|m[ée]dias sociaux)\s*:/.test(desc)) {
+    const isAbo = /onderhoud|opstart|gestion|maintenance|lancement|d[ée]marrage|mise en place|abonnement/.test(desc);
     return {
       boardEnvVar: "MONDAY_BOARD_SOCIAL",
       projectType: "Social",
@@ -159,7 +179,12 @@ function resolveBoardForProduct(
   // Productie intern (folie + niet-folie): nog geen definitieve briefing-regels
   // per opdracht, en wordt meestal door de ontwerper klaargezet i.p.v. account.
   // Blijft daarom voorlopig op het testbord i.p.v. het echte PRODUCTIE INTERN-bord.
-  if (/printfolie|snijfolie|dibond|forex|magneet|plaatsing:|ontvetter|lijmverwijderaar|turbo beton/.test(desc)) {
+  // FR: vinyle imprimé/découpé, aimant, pose/placement, dégraissant, dissolvant colle.
+  if (
+    /printfolie|snijfolie|dibond|forex|magneet|plaatsing\s*:|ontvetter|lijmverwijderaar|turbo beton|(vinyle|film|adh[ée]sif) (imprim[ée]|d[ée]coup[ée])|lettrage d[ée]coup[ée]|aimant|magn[ée]tique|^(pose|placement)\s*:|d[ée]graissant|dissolvant (de )?colle|d[ée]colle/.test(
+      desc
+    )
+  ) {
     return {
       boardEnvVar: "MONDAY_BOARD_TEST",
       projectType: "Productie intern (folie)",
@@ -174,7 +199,7 @@ function resolveBoardForProduct(
     };
   }
 
-  if (/^foto:|^video:/.test(desc)) {
+  if (/^(foto|photo|video|vid[ée]o)\s*:|^(photographie|vid[ée]ographie)/.test(desc)) {
     return {
       boardEnvVar: "MONDAY_BOARD_FOTOVIDEO",
       projectType: extractOpdrachtNaam(productDescription) ?? "Foto/Video",
@@ -223,10 +248,14 @@ function extractLineItems(
   return items;
 }
 
-// Tekst na "Ontwerp:" tot de eerste komma, als item-naam-suffix.
-// "Ontwerp: flyer, X uur gewerkt" -> "Flyer". Valt terug op "Ontwerp" als niets bruikbaars.
+// Tekst na "Ontwerp:" (of FR "Création graphique :") tot de eerste komma of
+// gedachtestreepje, als item-naam-suffix.
+// "Ontwerp: flyer, X uur gewerkt" -> "Flyer"; "Création graphique : Stickers – 90 €/heure" -> "Stickers".
+// Valt terug op "Ontwerp" als niets bruikbaars.
 function extractOntwerpSubType(description: string | undefined): string {
-  const match = description?.match(/ontwerp:\s*([^,]+)/i);
+  const match = description?.match(
+    /(?:ontwerp|cr[ée]ation graphique|conception graphique|design graphique|graphisme)\s*:\s*([^,–]+)/i
+  );
   const raw = match?.[1]?.trim();
   if (!raw || /^\.{2,}$/.test(raw)) return "Ontwerp";
   return raw.charAt(0).toUpperCase() + raw.slice(1);
@@ -238,15 +267,17 @@ function extractOntwerpSubType(description: string | undefined): string {
 function extractOpdrachtNaam(description: string | undefined): string | undefined {
   if (!description) return undefined;
   let d = description.trim();
-  d = d.replace(/^\(seo en geo\)\s*/i, "");
-  d = d.replace(/^codering:\s*/i, "");
-  d = d.replace(/^plugin website:\s*/i, "Plugin: ");
-  d = d.replace(/^video:\s*/i, "");
-  d = d.replace(/^foto:\s*/i, "");
-  d = d.replace(/^copywriting:\s*/i, "");
+  d = d.replace(/^\(seo e[nt] geo\)\s*/i, "");
+  d = d.replace(/^(codering|codage|programmation)\s*:\s*/i, "");
+  d = d.replace(/^(plugin website|plugin site (web|internet)|extension site (web|internet))\s*:\s*/i, "Plugin: ");
+  d = d.replace(/^(video|vid[ée]o)\s*:\s*/i, "");
+  d = d.replace(/^(foto|photo)\s*:\s*/i, "");
+  d = d.replace(/^(copywriting|r[ée]daction)\s*:\s*/i, "");
   // Bij Video/Foto staat de projectnaam vóór " - taaktype" (bv. "Bedrijfsfilm - pre productie, ...");
-  // valt anders terug op tot de eerste komma (bv. "Homepage tekst NL, €90/uur, ...").
-  const dashIndex = d.indexOf(" - ");
+  // FR-offertes gebruiken een gedachtestreepje (" – 90 €/heure").
+  // Valt anders terug op tot de eerste komma (bv. "Homepage tekst NL, €90/uur, ...").
+  const dashes = [d.indexOf(" - "), d.indexOf(" – ")].filter((i) => i !== -1);
+  const dashIndex = dashes.length > 0 ? Math.min(...dashes) : -1;
   const base = dashIndex !== -1 ? d.slice(0, dashIndex) : d.split(",")[0];
   const trimmed = base.trim();
   if (!trimmed) return undefined;
@@ -732,7 +763,9 @@ async function resolveCustomerDetails(
 
 // Vaste sjabloonzin die op zowat elke offerte staat (geldigheidsclausule) —
 // géén echte opmerking, altijd wegfilteren vóór we iets vergelijken/posten.
-const BOILERPLATE_QUOTATION_TEXT = /deze offerte is 7 dagen geldig vanaf[^.\n]*\.?/gi;
+// FR-variant: "Cette offre / Ce devis est valable 7 jours à partir de ...".
+const BOILERPLATE_QUOTATION_TEXT =
+  /(?:deze offerte is 7 dagen geldig vanaf|(?:cette offre|ce devis) est valable 7 jours)[^.\n]*\.?/gi;
 
 function stripBoilerplate(text: string): string {
   return text
@@ -1095,7 +1128,8 @@ export async function POST(req: NextRequest) {
     // die komen enkel als tekstregels in "Status productie offerte:" bij het
     // bijhorende ontwerp-item terecht. Enkel getest tegen de exacte sectienaam
     // "PRINT" — andere varianten nog te bevestigen.
-    const isPrintSection = (title: string) => title.toLowerCase().includes("print");
+    // FR-offertes: sectie "IMPRESSION".
+    const isPrintSection = (title: string) => /print|impression/.test(title.toLowerCase());
     const printItems = lineItems.filter((i) => isPrintSection(i.sectionTitle)).map((i) => i.description);
     const nonPrintItems = lineItems.filter((i) => !isPrintSection(i.sectionTitle));
 
