@@ -97,6 +97,24 @@ export async function getDeal(accessToken: string, dealId: string) {
   return data.data;
 }
 
+export async function listDealPhases(accessToken: string): Promise<{ id: string; name: string }[]> {
+  const res = await fetch(`${TL_API_BASE}/dealPhases.list`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${accessToken}`,
+    },
+    body: JSON.stringify({}),
+  });
+
+  if (!res.ok) {
+    throw new Error(`Teamleader dealPhases.list failed: ${res.status} ${await res.text()}`);
+  }
+
+  const data = await res.json();
+  return data.data ?? [];
+}
+
 export async function getCompany(accessToken: string, companyId: string) {
   const res = await fetch(`${TL_API_BASE}/companies.info`, {
     method: "POST",
@@ -173,7 +191,7 @@ export async function getUser(accessToken: string, userId: string) {
 export async function registerWebhook(
   accessToken: string,
   webhookUrl: string,
-  eventTypes: string[] = ["deal.won", "deal.updated"]
+  eventTypes: string[] = ["deal.won", "deal.updated", "deal.moved"]
 ) {
   const res = await fetch(`${TL_API_BASE}/webhooks.register`, {
     method: "POST",

@@ -47,11 +47,26 @@ export async function getTeamleaderTokens(
   };
 }
 
-export async function isQuotationProcessed(quotationId: string): Promise<boolean> {
+// Atomisch "claimen" van een offerte vóór de verwerking: Teamleader stuurt bij
+// één goedkeuring vaak deal.won, deal.moved en deal.updated vlak na elkaar, die
+// parallel binnenkomen. Enkel de request die de rij effectief invoegt, maakt de
+// Monday-items aan; de andere zien dat ze verloren hebben en stoppen.
+export async function claimQuotation(quotationId: string): Promise<boolean> {
   const { rows } = await sql`
-    SELECT 1 FROM processed_quotations WHERE quotation_id = ${quotationId}
+    INSERT INTO processed_quotations (quotation_id)
+    VALUES (${quotationId})
+    ON CONFLICT (quotation_id) DO NOTHING
+    RETURNING quotation_id
   `;
   return rows.length > 0;
+}
+
+// Claim terug vrijgeven als de verwerking mislukt, zodat een volgende webhook
+// (of Teamleader's retry) het opnieuw kan proberen.
+export async function releaseQuotationClaim(quotationId: string) {
+  await sql`
+    DELETE FROM processed_quotations WHERE quotation_id = ${quotationId} AND monday_item_id IS NULL
+  `;
 }
 
 export async function markQuotationProcessed(
@@ -63,7 +78,10 @@ export async function markQuotationProcessed(
   await sql`
     INSERT INTO processed_quotations (quotation_id, monday_item_id, monday_board_id, last_remark)
     VALUES (${quotationId}, ${mondayItemId}, ${mondayBoardId}, ${initialRemark})
-    ON CONFLICT (quotation_id) DO NOTHING
+    ON CONFLICT (quotation_id) DO UPDATE SET
+      monday_item_id = EXCLUDED.monday_item_id,
+      monday_board_id = EXCLUDED.monday_board_id,
+      last_remark = EXCLUDED.last_remark
   `;
 }
 
@@ -82,7 +100,8 @@ export async function getProcessedQuotation(quotationId: string): Promise<Proces
   if (rows.length === 0) return null;
   return {
     quotationId: rows[0].quotation_id,
-    mondayItemIds: (rows[0].monday_item_id as string).split(",").filter(Boolean),
+    // NULL = geclaimd maar nog in verwerking (zie claimQuotation).
+    mondayItemIds: ((rows[0].monday_item_id as string | null) ?? "").split(",").filter(Boolean),
     lastRemark: rows[0].last_remark,
   };
 }

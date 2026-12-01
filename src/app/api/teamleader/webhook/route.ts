@@ -1,10 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getDeal, getQuotation, getCompany, getContact, getUser } from "@/lib/teamleader";
+import { getDeal, getQuotation, getCompany, getContact, getUser, listDealPhases } from "@/lib/teamleader";
 import { createMondayItem, createMondaySubitem, createMondayUpdate, getMe } from "@/lib/monday";
 import { getValidAccessToken } from "@/lib/teamleader-auth";
 import { parseAccount, type TeamleaderAccount } from "@/lib/accounts";
 import {
-  isQuotationProcessed,
+  claimQuotation,
+  releaseQuotationClaim,
   markQuotationProcessed,
   getMondayTokenForTeamleaderUser,
   getProcessedQuotation,
@@ -24,6 +25,7 @@ const GROUP_ENV_VAR_BY_BOARD: Record<string, string> = {
   MONDAY_BOARD_SOCIAL: "MONDAY_GROUP_SOCIAL",
   MONDAY_BOARD_FOTOVIDEO: "MONDAY_GROUP_FOTOVIDEO",
   MONDAY_BOARD_TEST: "MONDAY_GROUP_TEST",
+  MONDAY_BOARD_ACCOUNTMANAGEMENT: "MONDAY_GROUP_ACCOUNTMANAGEMENT",
 };
 
 // ACCOUNT-kolom (people-type) heet niet overal hetzelfde ("person" vs "mensen").
@@ -36,6 +38,7 @@ const ACCOUNT_COLUMN_BY_BOARD: Record<string, string> = {
   MONDAY_BOARD_SOCIAL: "person",
   MONDAY_BOARD_FOTOVIDEO: "person",
   MONDAY_BOARD_TEST: "person",
+  MONDAY_BOARD_ACCOUNTMANAGEMENT: "person",
 };
 
 // OFFERTE-kolom: meestal een number-kolom, bij Copywriting een tekst-kolom.
@@ -48,6 +51,7 @@ const OFFERTE_COLUMN_BY_BOARD: Record<string, { id: string; type: "number" | "te
   MONDAY_BOARD_SOCIAL: { id: "nummers", type: "number" },
   MONDAY_BOARD_FOTOVIDEO: { id: "offerte", type: "number" },
   MONDAY_BOARD_TEST: { id: "nummers", type: "number" },
+  MONDAY_BOARD_ACCOUNTMANAGEMENT: { id: "nummers", type: "number" },
 };
 
 type BriefingKind =
@@ -63,7 +67,8 @@ type BriefingKind =
   | "copy"
   | "productie_intern_folie"
   | "productie_intern_nietfolie"
-  | "fotovideo";
+  | "fotovideo"
+  | "accountmanagement";
 
 // ---------------------------------------------------------------------------
 // Bepaalt, op basis van de omschrijving van de eerste offerteregel, welk
@@ -118,6 +123,19 @@ function resolveBoardForProduct(
     return { boardEnvVar: "MONDAY_BOARD_WEBSITES", projectType: "Website", briefingKinds: ["web"] };
   }
 
+  // Social media: onderhoud/opstart = abonnement, extra posts/startmeeting = losse post.
+  // Vóór Ontwerp: "Social media: extra posts (ontwerp, copy, ...)" hoort bij SOCIAL.
+  // ("Social media ads: ..." hoort bij Digital, niet hier.)
+  // FR: "Réseaux sociaux : gestion/maintenance/lancement/démarrage/mise en place/abonnement" = abo.
+  if (/^(social media|r[ée]seaux sociaux|m[ée]dias sociaux)\s*:/.test(desc)) {
+    const isAbo = /onderhoud|opstart|gestion|maintenance|lancement|d[ée]marrage|mise en place|abonnement/.test(desc);
+    return {
+      boardEnvVar: "MONDAY_BOARD_SOCIAL",
+      projectType: "Social",
+      briefingKinds: [isAbo ? "social_abo" : "social_extra"],
+    };
+  }
+
   // FR: "Création graphique : Stickers ..." (bv. REV-IMMO), "Conception graphique", "Graphisme".
   if (/ontwerp|cr[ée]ation graphique|conception graphique|design graphique|graphisme/.test(desc)) {
     return {
@@ -136,6 +154,30 @@ function resolveBoardForProduct(
     };
   }
 
+  // Account management (projectopvolging, ...) heeft een eigen bord.
+  // FR: "Gestion de compte", "Account management".
+  if (/^(account management|gestion de compte)/.test(desc)) {
+    return {
+      boardEnvVar: "MONDAY_BOARD_ACCOUNTMANAGEMENT",
+      projectType: "Account management",
+      briefingKinds: ["accountmanagement"],
+    };
+  }
+
+  // Uitzondering: het product "Copywriting Ads" hoort bij DIGITAL.
+  // FR: "Rédaction Ads" / "Rédaction publicités".
+  if (/^copywriting ads\b|^r[ée]daction (ads|publicit[ée]s?)\b/.test(desc)) {
+    return { boardEnvVar: "MONDAY_BOARD_DIGITAL", projectType: "Digital", briefingKinds: ["digital"] };
+  }
+
+  // Copywriting gaat (verder) altijd naar COPY, ook "Copywriting: social media ads" of
+  // "Copywriting: Google ads" — daarom vóór Advertising/Digital.
+  // FR: "Rédaction : ...", "Rédactionnel".
+  // Ook "(SEO et GEO) Rédaction : ..." (prefix tussen haakjes).
+  if (/copywriting|(^|\)\s*)r[ée]daction/.test(desc)) {
+    return { boardEnvVar: "MONDAY_BOARD_COPY", projectType: "Copy", briefingKinds: ["copy"] };
+  }
+
   // Social media ads (NL + FR "publicité(s) sur les réseaux sociaux") eerst, zodat
   // een FR "Publicité : réseaux sociaux" niet bij Advertising belandt.
   const isSocialAds =
@@ -148,7 +190,7 @@ function resolveBoardForProduct(
   }
 
   // Digital: SEO, Google Ads/Analytics/My Business, conversietracking, mailing, websitestructuur,
-  // social media ads ("SoMe ads" ook, bv. "Copywriting: SoMe ads (project X)" hoort bij Digital, niet Copy).
+  // social media ads / "SoMe ads" (tenzij Copywriting, zie hierboven).
   // FR: référencement, suivi des conversions, e-mailing, structure du site.
   if (
     isSocialAds ||
@@ -159,22 +201,7 @@ function resolveBoardForProduct(
     return { boardEnvVar: "MONDAY_BOARD_DIGITAL", projectType: "Digital", briefingKinds: ["digital"] };
   }
 
-  // FR: "Rédaction : ...", "Rédactionnel".
-  if (/copywriting|^r[ée]daction/.test(desc)) {
-    return { boardEnvVar: "MONDAY_BOARD_COPY", projectType: "Copy", briefingKinds: ["copy"] };
-  }
 
-  // Social media: onderhoud/opstart = abonnement, extra posts/startmeeting = losse post.
-  // ("social media ads:" hoort bij Digital, hierboven al afgevangen.)
-  // FR: "Réseaux sociaux : gestion/maintenance/lancement/démarrage/mise en place/abonnement" = abo.
-  if (/^(social media|r[ée]seaux sociaux|m[ée]dias sociaux)\s*:/.test(desc)) {
-    const isAbo = /onderhoud|opstart|gestion|maintenance|lancement|d[ée]marrage|mise en place|abonnement/.test(desc);
-    return {
-      boardEnvVar: "MONDAY_BOARD_SOCIAL",
-      projectType: "Social",
-      briefingKinds: [isAbo ? "social_abo" : "social_extra"],
-    };
-  }
 
   // Productie intern (folie + niet-folie): nog geen definitieve briefing-regels
   // per opdracht, en wordt meestal door de ontwerper klaargezet i.p.v. account.
@@ -673,6 +700,29 @@ function buildProductieInternNietFolieBriefing(params: BriefingParams) {
   ]);
 }
 
+function buildAccountManagementBriefing(params: BriefingParams) {
+  return toBriefingHtml([
+    "BRIEFING ACCOUNT MANAGEMENT",
+    "-------------------------------------------",
+    `Contact klant: ${params.customerName}${params.customer?.email ? ` (${params.customer.email})` : ""}`,
+    "",
+    `Dealnummer TL: ${params.dealReference}`,
+    "",
+    `Opdracht: ${params.productDescription ?? ">> hier komt de uitleg vd briefing te staan"}`,
+    "(Highlights = BOLD & ORANJE) >> strakke deadline / hou rekening met / …",
+    "",
+    "Status offerte: goedgekeurd",
+    `${params.quantity != null ? params.quantity : "x"} uur afgesproken met de klant in totaal: `,
+    "In regie: ",
+    "",
+    "Benaming NAS: ",
+    "",
+    `Telefoonnr: ${params.customer?.phone ?? ""}`,
+    "",
+    "Extra info?: ",
+  ]);
+}
+
 function buildFotoVideoBriefing(params: BriefingParams) {
   // Placeholder-template: naamgeving/structuur voor Foto & Video nog te bevestigen.
   return toBriefingHtml([
@@ -705,6 +755,7 @@ const BRIEFING_BUILDERS: Record<Exclude<BriefingKind, "web" | "ontwerp">, (param
   productie_intern_folie: buildProductieInternFolieBriefing,
   productie_intern_nietfolie: buildProductieInternNietFolieBriefing,
   fotovideo: buildFotoVideoBriefing,
+  accountmanagement: buildAccountManagementBriefing,
 };
 
 // Klant ophalen op basis van deal.lead.customer (kan een company of contact zijn).
@@ -799,6 +850,9 @@ async function handleDealUpdated(req: NextRequest, dealId: string, account: Team
     if (!processed) {
       return NextResponse.json({ received: true, skipped: "offerte nog niet verwerkt via deal.won" });
     }
+    if (processed.mondayItemIds.length === 0) {
+      return NextResponse.json({ received: true, skipped: "offerte wordt nog verwerkt" });
+    }
 
     const quotation = await getQuotation(accessToken, quotationId);
     const rawText = (quotation?.text ?? "").trim();
@@ -890,6 +944,9 @@ async function handleStikselDealWon(req: NextRequest, dealId: string) {
     return NextResponse.json({ error: "Server niet correct geconfigureerd" }, { status: 500 });
   }
 
+  let claimedQuotationId: string | undefined;
+  let completed = false;
+
   try {
     const accessToken = await getValidAccessToken("stiksel");
     console.log(`[teamleader/webhook] Stiksel-deal ${dealId} ophalen bij Teamleader...`);
@@ -901,10 +958,11 @@ async function handleStikselDealWon(req: NextRequest, dealId: string) {
       return NextResponse.json({ error: "Geen offerte gekoppeld aan deze deal" }, { status: 422 });
     }
 
-    if (await isQuotationProcessed(quotationId)) {
-      console.log(`[teamleader/webhook] Stiksel-offerte ${quotationId} is al verwerkt, sla over.`);
+    if (!(await claimQuotation(quotationId))) {
+      console.log(`[teamleader/webhook] Stiksel-offerte ${quotationId} is al verwerkt (of in verwerking), sla over.`);
       return NextResponse.json({ received: true, skipped: "already processed" });
     }
+    claimedQuotationId = quotationId;
 
     const quotation = await getQuotation(accessToken, quotationId);
     const lineItems = extractLineItems(quotation);
@@ -973,12 +1031,59 @@ async function handleStikselDealWon(req: NextRequest, dealId: string) {
     }
 
     await markQuotationProcessed(quotationId, mondayItemId, boardId, (quotation?.text ?? "").trim() || null);
+    completed = true;
 
     return NextResponse.json({ received: true, account: "stiksel", createdItems: [{ itemId: mondayItemId, boardId }] });
   } catch (err) {
     console.error(`[teamleader/webhook] Verwerking van Stiksel-deal ${dealId} mislukt:`, err);
     return NextResponse.json({ error: "Verwerking mislukt", details: `${err}` }, { status: 500 });
+  } finally {
+    if (claimedQuotationId && !completed) {
+      await releaseQuotationClaim(claimedQuotationId).catch((err) =>
+        console.error(`[teamleader/webhook] Claim vrijgeven mislukt voor ${claimedQuotationId}:`, err)
+      );
+    }
   }
+}
+
+// Een deal telt als "net aanvaard" als hij nog niet verwerkt is, nu in de fase
+// "Aanvaard" staat en die fase voor het eerst recent betrad. Status won of een
+// aanvaarde offerte volstaat bewust niet: afgewerkte deals die naar een volgende
+// fase schuiven hebben die ook, en zijn vaak manueel in Monday aangemaakt (dus
+// niet gekend in processed_quotations). Echte goedkeuringen lopen via deal.won.
+const ACCEPT_WINDOW_MS = 3 * 24 * 60 * 60 * 1000;
+const ACCEPT_CUTOFF_MS = new Date("2026-11-05T00:00:00Z").getTime();
+
+async function checkRecentlyAccepted(
+  account: TeamleaderAccount,
+  dealId: string
+): Promise<{ accepted: boolean; reason: string }> {
+  const accessToken = await getValidAccessToken(account);
+  const deal = await getDeal(accessToken, dealId);
+  const quotationId: string | undefined = deal?.quotations?.[0]?.id;
+  if (!quotationId) return { accepted: false, reason: "geen offerte gekoppeld" };
+
+  if (await getProcessedQuotation(quotationId)) return { accepted: false, reason: "al verwerkt" };
+
+  const phaseId: string | undefined = deal?.current_phase?.id;
+  if (!phaseId) return { accepted: false, reason: "geen huidige fase" };
+
+  const phases = await listDealPhases(accessToken);
+  const phaseName = phases.find((p) => p.id === phaseId)?.name ?? "";
+  if (!/aanvaard/i.test(phaseName)) return { accepted: false, reason: `fase "${phaseName}"` };
+
+  // De eerste keer in deze fase telt: een deal die eerder al aanvaard was en
+  // terug naar "Aanvaard" gesleept wordt, is geen nieuwe aanvaarding.
+  const phaseStarts = (deal?.phase_history ?? [])
+    .filter((p: any) => p?.phase?.id === phaseId && p?.started_at)
+    .map((p: any) => new Date(p.started_at).getTime());
+  if (phaseStarts.length === 0) return { accepted: false, reason: "fasestart onbekend" };
+
+  const firstAccepted = Math.min(...phaseStarts);
+  if (firstAccepted < ACCEPT_CUTOFF_MS) return { accepted: false, reason: "aanvaard vóór startdatum" };
+  if (Date.now() - firstAccepted > ACCEPT_WINDOW_MS) return { accepted: false, reason: "niet recent aanvaard" };
+
+  return { accepted: true, reason: `fase "${phaseName}"` };
 }
 
 export async function POST(req: NextRequest) {
@@ -1014,11 +1119,28 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Onbekend account" }, { status: 400 });
   }
 
-  if (eventType === "deal.updated") {
-    return handleDealUpdated(req, dealId, account);
+  // Secret vóór alles controleren: een call met een ongeldige/verouderde secret
+  // mag geen offerte claimen (anders verliest de geldige call de claim).
+  if (!process.env.WEBHOOK_SECRET || req.nextUrl.searchParams.get("secret") !== process.env.WEBHOOK_SECRET) {
+    console.warn("[teamleader/webhook] Ongeldige of ontbrekende webhook secret, request geweigerd.");
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
-  if (eventType && eventType !== "deal.won") {
+  if (eventType === "deal.updated" || eventType === "deal.moved") {
+    // Accounts slepen een deal soms manueel naar de fase "Aanvaard" i.p.v. de
+    // offerte via CloudSign te laten tekenen. Dan vuurt geen deal.won, enkel
+    // deal.moved/deal.updated. Is de deal net aanvaard en nog niet verwerkt,
+    // dan behandelen we dit als deal.won (claimQuotation voorkomt dubbels).
+    const check = await checkRecentlyAccepted(account, dealId).catch((err) => {
+      console.error(`[teamleader/webhook] Aanvaard-check mislukt voor deal ${dealId}:`, err);
+      return { accepted: false, reason: "check mislukt" };
+    });
+    if (!check.accepted) {
+      if (eventType === "deal.updated") return handleDealUpdated(req, dealId, account);
+      return NextResponse.json({ received: true, skipped: `deal.moved: ${check.reason}` });
+    }
+    console.log(`[teamleader/webhook] ${eventType} voor deal ${dealId} behandeld als deal.won (${check.reason}).`);
+  } else if (eventType && eventType !== "deal.won") {
     console.log(`[teamleader/webhook] Event type '${eventType}' genegeerd (verwacht: deal.won).`);
     return NextResponse.json({ received: true, skipped: "wrong event type" });
   }
@@ -1029,6 +1151,10 @@ export async function POST(req: NextRequest) {
   }
 
   let quotationId: string | undefined;
+  let claimed = false;
+  let completed = false;
+  let quotationTextForMark: string | null = null;
+  const createdItems: { itemId: string; boardId: string }[] = [];
 
   try {
     // --- 1. Deal ophalen om de gekoppelde offerte + klant te vinden ---
@@ -1042,15 +1168,17 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "Geen offerte gekoppeld aan deze deal" }, { status: 422 });
     }
 
-    // --- 2. Idempotency check ---
-    if (await isQuotationProcessed(quotationId)) {
-      console.log(`[teamleader/webhook] Offerte ${quotationId} is al verwerkt, sla over.`);
+    // --- 2. Idempotency: atomisch claimen (zie claimQuotation) ---
+    if (!(await claimQuotation(quotationId))) {
+      console.log(`[teamleader/webhook] Offerte ${quotationId} is al verwerkt (of in verwerking), sla over.`);
       return NextResponse.json({ received: true, skipped: "already processed" });
     }
+    claimed = true;
 
     // --- 3. Offerte + klant ophalen ---
     console.log(`[teamleader/webhook] Offerte ${quotationId} ophalen bij Teamleader...`);
     const quotation = await getQuotation(accessToken, quotationId);
+    quotationTextForMark = (quotation?.text ?? "").trim() || null;
     const lineItems = extractLineItems(quotation);
     const { name: customerName, details: customerDetails } = await resolveCustomerDetails(accessToken, deal);
     const dealReference = deal?.reference ?? dealId;
@@ -1144,7 +1272,6 @@ export async function POST(req: NextRequest) {
     const itemsToProcess = nonPrintItems.filter((i) => !isPluginLine(i.description));
     const pluginItems = nonPrintItems.filter((i) => isPluginLine(i.description));
 
-    const createdItems: { itemId: string; boardId: string }[] = [];
     let mainWebsiteItemId: string | undefined;
 
     // Bij precies 1 ontwerp-item in de offerte is er geen ambiguïteit: alle
@@ -1172,7 +1299,7 @@ export async function POST(req: NextRequest) {
       // - Website/Domeinnaam/Webhosting/E-mailhosting: KLANT - CATEGORIE - OPDRACHT (ongewijzigd)
       const isOntwerp = boardMatch.briefingKinds.includes("ontwerp");
       const isCopy = boardMatch.briefingKinds.includes("copy");
-      const isNoLabelCategory = ["advertising", "digital", "social_abo", "social_extra", "fotovideo"].some((k) =>
+      const isNoLabelCategory = ["advertising", "digital", "social_abo", "social_extra", "fotovideo", "accountmanagement"].some((k) =>
         boardMatch.briefingKinds.includes(k as BriefingKind)
       );
       const opdrachtNaam = extractOpdrachtNaam(productDescription);
@@ -1317,8 +1444,9 @@ export async function POST(req: NextRequest) {
       quotationId,
       createdItems.map((i) => i.itemId).join(","),
       createdItems.map((i) => i.boardId).join(","),
-      (quotation?.text ?? "").trim() || null
+      quotationTextForMark
     );
+    completed = true;
 
     return NextResponse.json({ received: true, createdItems });
   } catch (err) {
@@ -1327,5 +1455,21 @@ export async function POST(req: NextRequest) {
       { error: "Verwerking mislukt", details: `${err}` },
       { status: 500 }
     );
+  } finally {
+    // Niet afgerond na een claim: wat al aangemaakt is vastleggen (anders maakt
+    // een retry dubbels), en enkel bij niets aangemaakt de claim vrijgeven.
+    if (claimed && !completed && quotationId) {
+      const qid = quotationId;
+      const settle =
+        createdItems.length > 0
+          ? markQuotationProcessed(
+              qid,
+              createdItems.map((i) => i.itemId).join(","),
+              createdItems.map((i) => i.boardId).join(","),
+              quotationTextForMark
+            )
+          : releaseQuotationClaim(qid);
+      await settle.catch((err) => console.error(`[teamleader/webhook] Claim afhandelen mislukt voor ${qid}:`, err));
+    }
   }
 }
