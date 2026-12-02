@@ -237,6 +237,31 @@ function resolveBoardForProduct(
   return null;
 }
 
+// Domeinnaam/webhosting/e-mailhosting staat vaak op meerdere regels van één
+// offerte (bv. "Codering: domeinnaam en webhosting" + "Webhosting, jaarlijks
+// gefactureerd"). Dat moet één item worden, niet één per regel: alle
+// hosting-regels samenvoegen tot één regel met de unie van de soorten.
+const HOSTING_KINDS = ["domeinnaam", "webhosting", "emailhosting"] as const;
+const HOSTING_LABELS: Record<(typeof HOSTING_KINDS)[number], string> = {
+  domeinnaam: "Domeinnaam",
+  webhosting: "Webhosting",
+  emailhosting: "E-mailhosting",
+};
+
+function mergeHostingLines<T extends { description: string; quantity?: number }>(items: T[]): T[] {
+  const kindsOf = (d: string) =>
+    (resolveBoardForProduct(d)?.briefingKinds ?? []).filter((k) =>
+      (HOSTING_KINDS as readonly string[]).includes(k)
+    ) as (typeof HOSTING_KINDS)[number][];
+  const hosting = items.filter((i) => kindsOf(i.description).length > 0);
+  if (hosting.length < 2) return items;
+
+  const kinds = HOSTING_KINDS.filter((k) => hosting.some((i) => kindsOf(i.description).includes(k)));
+  const merged = { ...hosting[0], description: kinds.map((k) => HOSTING_LABELS[k]).join(" & "), quantity: undefined };
+  const firstIndex = items.indexOf(hosting[0]);
+  return items.flatMap((i, idx) => (idx === firstIndex ? [merged] : hosting.includes(i) ? [] : [i]));
+}
+
 function withBoardId<T extends { boardEnvVar: string }>(match: T | null) {
   if (!match) return null;
   const boardId = process.env[match.boardEnvVar];
@@ -1269,7 +1294,7 @@ export async function POST(req: NextRequest) {
     // subitem op het hoofd-website-item van dezelfde offerte. Eerst alle
     // andere regels verwerken (zodat het hoofd-item al bestaat), dan de plugins.
     const isPluginLine = (desc: string) => resolveBoardForProduct(desc)?.isPlugin === true;
-    const itemsToProcess = nonPrintItems.filter((i) => !isPluginLine(i.description));
+    const itemsToProcess = mergeHostingLines(nonPrintItems.filter((i) => !isPluginLine(i.description)));
     const pluginItems = nonPrintItems.filter((i) => isPluginLine(i.description));
 
     let mainWebsiteItemId: string | undefined;
